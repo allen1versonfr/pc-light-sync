@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- A window. It has the on/off switch, the settings, the bulbs, and a drawing of the room with every bulb in its live colour.
+- Screen choice: both screens together, or only the one you pick.
+- Settings for brightness, dark scenes, colour strength and speed, and for each bulb its place, its own brightness and a
+  button that flashes it. They are kept through updates.
+- An icon by the clock. Closing the window keeps the lights running.
+- Bulb setup, the Apple Home code, updates and the log are in the window too.
+- Apple Home: PC Sync is now a light with a brightness for all bulbs, Hue too.
+
+### Changed
+- `setup` and `setup-energizer` are gone. Use Set up bulbs in the window. An existing setup carries over.
+- In Apple Home, the PC Sync switch is replaced by the new PC Sync light, so automations with the old switch need it picked again.
+
+### Fixed
+- Colours: light is now mixed as light and not as screen numbers, and Hue bulbs get an exact colour position.
+- Lights were too dark: brightness is now the scene's real brightness, and dark scenes are lifted.
+- Phone colours on Energizer bulbs were off (orange came out yellowish), and whites used the coloured LEDs.
+- Changing an Energizer bulb's brightness on the phone stopped it following the screen. Now it only dims it.
+- An Energizer bulb could be left in the wrong mode after the app was stopped the hard way.
+
 ## [0.2.1] - 2026-12-30
 
 ### Fixed

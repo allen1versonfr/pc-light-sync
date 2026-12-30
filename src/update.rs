@@ -1,6 +1,9 @@
 //! Updates from GitHub Releases, by Vidocq's rules: checked by SHA-256, tried before it's used, the old version kept.
 //! Settings are stored away from the exe, so replacing it never touches them.
-use crate::note;
+use crate::{
+    note,
+    shared::{Shared, Updates, lock},
+};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -9,6 +12,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
@@ -106,12 +110,16 @@ fn fetch(new: &Path, [a, b, c]: [u32; 3], size: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn install() -> Result<()> {
-    let Some((v @ [a, b, c], size)) = newer()? else {
-        note!("You have the newest version, {}.", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+fn text([a, b, c]: [u32; 3]) -> String {
+    format!("{a}.{b}.{c}")
+}
+
+/// Returns what happened, in words.
+pub fn install() -> Result<String> {
+    let Some((v, size)) = newer()? else {
+        return Ok(format!("You have the newest version, {}.", env!("CARGO_PKG_VERSION")));
     };
-    note!("Downloading version {a}.{b}.{c}...");
+    note!("Downloading version {}...", text(v));
     let exe = std::env::current_exe()?;
     let new = beside(&exe, "new");
     let done = fetch(&new, v, size).and_then(|()| swap(&exe, &new, &beside(&exe, "previous")));
@@ -119,11 +127,14 @@ pub fn install() -> Result<()> {
         let _ = fs::remove_file(&new);
     }
     done?;
-    note!("Updated from {} to {a}.{b}.{c}. Your setup is kept. To go back: pc-light-sync undo-update", env!("CARGO_PKG_VERSION"));
-    Ok(())
+    Ok(format!("Updated from {} to {}. Your setup is kept. To go back: pc-light-sync undo-update", env!("CARGO_PKG_VERSION"), text(v)))
 }
 
-pub fn undo() -> Result<()> {
+pub fn has_previous() -> bool {
+    std::env::current_exe().is_ok_and(|exe| beside(&exe, "previous").is_file())
+}
+
+pub fn undo() -> Result<String> {
     let exe = std::env::current_exe()?;
     let (previous, new) = (beside(&exe, "previous"), beside(&exe, "new"));
     if !previous.is_file() {
@@ -132,23 +143,64 @@ pub fn undo() -> Result<()> {
     // Aside first, because the version in use takes the "previous" name.
     fs::rename(&previous, &new)?;
     swap(&exe, &new, &previous)?;
-    note!("Went back to the previous version.");
-    Ok(())
+    Ok("Went back to the previous version.".into())
 }
 
-/// Says so when there is a new version, now and every 6 hours.
-pub fn watch() {
-    std::thread::spawn(|| {
-        let mut told = None;
+/// Installs or goes back from the window, then starts the app again.
+pub fn in_window(shared: &Arc<Shared>, work: fn() -> Result<String>) {
+    *lock(&shared.updates) = Updates { busy: true, message: "Working on it...".into(), newer: None };
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let done = work();
+        let message = match &done {
+            Ok(text) => text.clone(),
+            Err(e) => format!("That didn't work: {e:#}."),
+        };
+        note!("{message}");
+        *lock(&shared.updates) = Updates { message, ..Default::default() };
+        if done.is_ok() {
+            shared.quit(true);
+        }
+    });
+}
+
+fn look(shared: &Shared) -> String {
+    match newer() {
+        Ok(found) => {
+            let found = found.map(|(v, _)| text(v));
+            let message = found.as_ref().map_or("You have the newest version.".into(), |v| format!("Version {v} is out."));
+            if lock(&shared.updates).newer != found {
+                note!("{message}");
+            }
+            lock(&shared.updates).newer = found;
+            message
+        }
+        // Being offline is normal, so this isn't shown unless someone asked.
+        Err(e) => {
+            crate::log::write(&format!("Looking for an update failed: {e:#}"));
+            format!("Looking for an update didn't work: {e:#}.")
+        }
+    }
+}
+
+/// Looks now, because someone asked.
+pub fn check(shared: &Arc<Shared>) {
+    lock(&shared.updates).busy = true;
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let message = look(&shared);
+        let mut updates = lock(&shared.updates);
+        (updates.busy, updates.message) = (false, message);
+    });
+}
+
+/// Looks now and every 6 hours.
+pub fn watch(shared: &Arc<Shared>) {
+    let shared = shared.clone();
+    std::thread::spawn(move || {
         loop {
-            match newer() {
-                Ok(Some((v @ [a, b, c], _))) if told != Some(v) => {
-                    told = Some(v);
-                    note!("Version {a}.{b}.{c} is out. To install it, press Ctrl+C and run: pc-light-sync update");
-                }
-                Ok(_) => {}
-                // Being offline is normal, so this only goes in the log.
-                Err(e) => crate::log::write(&format!("Looking for an update failed: {e:#}")),
+            if shared.settings.borrow().look_for_updates {
+                look(&shared);
             }
             std::thread::sleep(CHECK_EVERY);
         }

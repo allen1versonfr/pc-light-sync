@@ -62,7 +62,8 @@ impl ::log::Log for Libraries {
         meta.level() <= ::log::Level::Warn
     }
     fn log(&self, record: &::log::Record) {
-        if self.enabled(record.metadata()) {
+        // It warns about every message from other devices that it doesn't know, many times a minute.
+        if self.enabled(record.metadata()) && record.target() != "libmdns::fsm" {
             write(&format!("{} {}: {}", record.level(), record.target(), record.args()));
         }
     }

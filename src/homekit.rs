@@ -1,9 +1,13 @@
-//! Shows the Energizer bulbs and a "PC Sync" switch in Apple's Home app. The Hue Bridge brings its own bulbs there.
-use crate::{Mode, set_mode};
+//! Shows the Energizer bulbs and a "PC Sync" light, for all bulbs together, in Apple's Home app. The Hue Bridge brings its own bulbs there.
+use crate::{
+    Mode, set_mode,
+    shared::{Pairing, Shared, lock},
+};
+use crate::settings::Settings;
 use anyhow::{Context, Result, anyhow};
 use hap::{
     Config, MacAddress, Pin,
-    accessory::{AccessoryCategory, AccessoryInformation, bridge::BridgeAccessory, lightbulb::LightbulbAccessory, switch::SwitchAccessory},
+    accessory::{AccessoryCategory, AccessoryInformation, bridge::BridgeAccessory, lightbulb::LightbulbAccessory},
     characteristic::{CharacteristicCallbacks, HapCharacteristic},
     server::{IpServer, Server},
     storage::{FileStorage, Storage},
@@ -11,7 +15,7 @@ use hap::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use md5::{Digest, Md5};
 use sha2::Sha512;
-use std::{net::UdpSocket, path::Path};
+use std::{net::UdpSocket, path::Path, sync::Arc};
 use tokio::sync::watch;
 
 /// What the Home app shows for a bulb, and what it last asked for.
@@ -48,7 +52,7 @@ fn info(name: &str, serial: &str) -> AccessoryInformation {
 /// A number that stays the same for a bulb, so the Home app keeps its room and scenes after a new setup.
 fn accessory_id(bulb: &str) -> u64 {
     let hash = Md5::digest(bulb);
-    // 1 is the bridge and 2 the switch.
+    // 1 is the bridge, and 2 was a switch before version 0.3.
     u64::from(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])) + 3
 }
 
@@ -125,8 +129,45 @@ fn local_ip() -> Result<std::net::IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
+/// On and off for syncing, with the brightness of all bulbs. Hue bulbs don't listen to the phone while they sync, so this is
+/// also the way to dim those.
+fn pc_sync(shared: &Arc<Shared>) -> Result<LightbulbAccessory> {
+    let mut accessory = LightbulbAccessory::new(accessory_id("pc-sync"), info("PC Sync", "pc-sync"))?;
+    renumber!(accessory);
+    let light = &mut accessory.lightbulb;
+    (light.color_temperature, light.name, light.hue, light.saturation) = (None, None, None, None);
+    let s = shared.clone();
+    light.power_state.on_read(Some(move || Ok(Some(*s.mode.borrow() == Mode::Sync))));
+    let s = shared.clone();
+    light.power_state.on_update(Some(move |_: &bool, on: &bool| {
+        set_mode(&s.mode, if *on { Mode::Sync } else { Mode::Idle });
+        Ok(())
+    }));
+    let brightness = light.brightness.as_mut().context("no brightness")?;
+    let percent = |s: &Settings| (s.brightness * 100.0).round() as i32;
+    let s = shared.clone();
+    brightness.on_read(Some(move || Ok(Some(percent(&s.settings.borrow())))));
+    let s = shared.clone();
+    brightness.on_update(Some(move |_: &i32, new: &i32| {
+        s.settings.send_if_modified(|settings| {
+            let changed = percent(settings) != *new;
+            if changed {
+                settings.brightness = *new as f32 / 100.0;
+            }
+            changed
+        });
+        Ok(())
+    }));
+    Ok(accessory)
+}
+
+/// Whether a phone has added the lights.
+pub fn paired(folder: &Path) -> bool {
+    std::fs::read_dir(folder.join("pairings")).is_ok_and(|mut files| files.next().is_some())
+}
+
 /// Runs until dropped. `folder` keeps the pairing with the Home app.
-pub async fn serve(folder: &Path, bulbs: Vec<PhoneBulb>, mode: watch::Sender<Mode>) -> Result<()> {
+pub async fn serve(folder: &Path, bulbs: Vec<PhoneBulb>, shared: &Arc<Shared>) -> Result<()> {
     let mut storage = FileStorage::new(folder).await?;
     let mut config = match storage.load_config().await {
         Ok(config) => config,
@@ -155,30 +196,17 @@ pub async fn serve(folder: &Path, bulbs: Vec<PhoneBulb>, mode: watch::Sender<Mod
     let device = config.device_id.to_string().to_uppercase();
     let setup_id = setup_id(&device);
     let _ = libmdns::EXTRA_TXT.set(format!("sh={}", setup_hash(&setup_id, &device)));
-    if storage.count_pairings().await? == 0 {
-        let pin = serde_json::to_value(&config.pin)?;
-        let digits: String = pin["pin"].as_array().context("no pin")?.iter().map(|d| d.to_string()).collect();
-        println!("\nTo add the lights to Apple Home, scan this with the iPhone's camera:\n");
-        crate::print_qr(&qr_text(AccessoryCategory::Bridge as u64, &digits, &setup_id)?)?;
-        println!(
-            "  Or in the Home app: +, Add Accessory, More options, PC Light Sync, code {}-{}-{}\n",
-            &digits[..3],
-            &digits[3..5],
-            &digits[5..]
-        );
-    }
+    let pin = serde_json::to_value(&config.pin)?;
+    let digits: String = pin["pin"].as_array().context("no pin")?.iter().map(|d| d.to_string()).collect();
+    *lock(&shared.pairing) = Pairing {
+        qr: qr_text(AccessoryCategory::Bridge as u64, &digits, &setup_id)?,
+        code: format!("{}-{}-{}", &digits[..3], &digits[3..5], &digits[5..]),
+        problem: String::new(),
+    };
 
     let server = IpServer::new(config, storage).await?;
     server.add_accessory(BridgeAccessory::new(1, info("PC Light Sync", "bridge"))?).await?;
-    let mut sync = SwitchAccessory::new(2, info("PC Sync", "switch"))?;
-    renumber!(sync);
-    let reader = mode.subscribe();
-    sync.switch.power_state.on_read(Some(move || Ok(Some(*reader.borrow() == Mode::Sync))));
-    sync.switch.power_state.on_update(Some(move |_: &bool, on: &bool| {
-        set_mode(&mode, if *on { Mode::Sync } else { Mode::Idle });
-        Ok(())
-    }));
-    server.add_accessory(sync).await?;
+    server.add_accessory(pc_sync(shared)?).await?;
     for b in bulbs {
         server.add_accessory(bulb(b)?).await?;
     }
@@ -205,11 +233,15 @@ mod tests {
     #[ignore]
     async fn phone_controls_a_bulb_and_the_switch() {
         let folder = std::env::temp_dir().join(format!("pc-light-sync-{}", uuid::Uuid::new_v4()));
-        let (mode, watcher) = watch::channel(Mode::Sync);
+        let shared = Shared::new(Settings::default(), tokio::runtime::Handle::current());
+        let watcher = shared.mode.subscribe();
         let (state, bulb) = watch::channel(Phone { on: true, hue: 200.0, saturation: 50.0, brightness: 80, asked: 0 });
         let bulbs = vec![PhoneBulb { id: "test-bulb".into(), name: "Test bulb".into(), state }];
         let home = folder.join("app");
-        let app = tokio::spawn(async move { serve(&home, bulbs, mode).await });
+        let app = tokio::spawn({
+            let shared = shared.clone();
+            async move { serve(&home, bulbs, &shared).await }
+        });
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!app.is_finished(), "{:?}", app.await);
 
@@ -247,7 +279,9 @@ mod tests {
         };
         handle.accessories().await.unwrap();
 
-        let (aid, on) = handle.find(S::LightBulb, C::On).unwrap();
+        // Both lights number their settings the same.
+        let aid = accessory_id("test-bulb");
+        let (_, on) = handle.find(S::LightBulb, C::On).unwrap();
         let (_, brightness) = handle.find(S::LightBulb, C::Brightness).unwrap();
         assert!(matches!(handle.read(aid, on).await.unwrap(), CharValue::Bool(true)));
         handle.write(aid, on, CharValue::Bool(false)).await.unwrap();
@@ -255,11 +289,13 @@ mod tests {
         let now = *bulb.borrow();
         assert_eq!((now.on, now.brightness, now.hue, now.asked), (false, 35, 200.0, 2));
 
-        let (aid, on) = handle.find(S::Switch, C::On).unwrap();
+        let aid = accessory_id("pc-sync");
         handle.write(aid, on, CharValue::Bool(false)).await.unwrap();
         assert_eq!(*watcher.borrow(), Mode::Idle);
         handle.write(aid, on, CharValue::Bool(true)).await.unwrap();
         assert_eq!(*watcher.borrow(), Mode::Sync);
+        handle.write(aid, brightness, CharValue::Int(40)).await.unwrap();
+        assert_eq!(shared.settings.borrow().brightness, 0.4);
         app.abort();
         std::fs::remove_dir_all(folder).unwrap();
     }

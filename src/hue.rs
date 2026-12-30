@@ -1,7 +1,8 @@
 //! Philips Hue over the local network: setup by web calls, colours by the encrypted Entertainment stream.
 use crate::{
     Mode,
-    color::{Rgb, Zone, ZoneColors, ease, of},
+    color::{Tone, Zone},
+    shared::{Bulb, Shared},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use std::{net::UdpSocket, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use webrtc_dtls::{cipher_suite::CipherSuiteId, config::Config, conn::DTLSConn};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Hue {
     bridge: String,
     username: String,
@@ -77,11 +78,14 @@ pub fn find() -> Result<Vec<(String, String)>> {
 }
 
 /// Waits for the button on the bridge and registers this app.
-pub fn register() -> Result<Bridge> {
+pub fn register(press: impl Fn(), cancelled: impl Fn() -> bool) -> Result<Bridge> {
     let (id, ip) = find()?.into_iter().next().context("No Hue Bridge found on this network")?;
-    println!("Found a Hue Bridge at {ip}.\n\n  >>> Press the round button on the Hue Bridge now. <<<\n");
+    press();
     let agent = agent();
     for _ in 0..90 {
+        if cancelled() {
+            break;
+        }
         let reply: Value = agent
             .post(format!("https://{ip}/api"))
             .send_json(json!({"devicetype": "pc-light-sync#windows", "generateclientkey": true}))?
@@ -104,7 +108,7 @@ pub fn register() -> Result<Bridge> {
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    bail!("The button wasn't pressed in time. Run setup again.")
+    bail!("The button wasn't pressed in time")
 }
 
 impl Bridge {
@@ -161,7 +165,7 @@ impl Bridge {
     }
 
     /// Makes the "PC Sync" area from the placed lights, replacing the one from an earlier setup.
-    pub fn make_area(&mut self, placed: &[(Light, Zone)]) -> Result<()> {
+    pub fn make_area(&self, placed: &[(Light, Zone)]) -> Result<Hue> {
         let services = self.call("GET", "entertainment", None)?;
         let mut locations = Vec::new();
         let mut zones = Vec::new();
@@ -210,14 +214,12 @@ impl Bridge {
                 Some((c["channel_id"].as_u64()? as u8, zones.iter().find(|(s, _)| s == service)?.1))
             })
             .collect();
-        let old = std::mem::replace(&mut self.hue.area, area);
-        self.hue.channels = channels;
-        self.hue.lights = placed.iter().map(|(l, _)| l.id.clone()).collect();
+        let old = &self.hue.area;
         if !old.is_empty() {
             // It may already have been removed in the Hue app.
             let _ = self.call("DELETE", &format!("entertainment_configuration/{old}"), None);
         }
-        Ok(())
+        Ok(Hue { area, channels, lights: placed.iter().map(|(l, _)| l.id.clone()).collect(), ..self.hue.clone() })
     }
 
     fn action(&self, action: &str) -> Result<()> {
@@ -233,7 +235,7 @@ impl Bridge {
         let identity = auth
             .headers()
             .get("hue-application-id")
-            .context("The bridge doesn't know this app any more. Run setup again")?
+            .context("The bridge doesn't know this app any more. Set up Hue again")?
             .as_bytes()
             .to_vec();
         let key = from_hex(&self.hue.client_key)?;
@@ -251,22 +253,47 @@ impl Bridge {
         Ok(tokio::time::timeout(Duration::from_secs(8), handshake).await.map_err(|_| anyhow!("The Hue stream didn't start"))??)
     }
 
-    async fn stream(&self, screen: &watch::Receiver<ZoneColors>, mode: &mut watch::Receiver<Mode>) -> Result<()> {
+    /// The light on each channel of the area.
+    fn bulbs(&self) -> Result<Vec<(u8, Bulb)>> {
+        let lights = self.color_lights()?;
+        let services = self.call("GET", "entertainment", None)?;
+        let config = self.call("GET", &format!("entertainment_configuration/{}", self.hue.area), None)?;
+        let mut bulbs = Vec::new();
+        for &(channel, zone) in &self.hue.channels {
+            let member = config[0]["channels"].as_array().into_iter().flatten().find(|c| c["channel_id"] == channel);
+            let service = member.map(|c| &c["members"][0]["service"]["rid"]);
+            let owner = services.as_array().into_iter().flatten().find(|s| Some(&s["id"]) == service).map(|s| &s["owner"]["rid"]);
+            let Some(light) = lights.iter().find(|l| owner.is_some_and(|o| *o == l.device.as_str())) else { continue };
+            let (id, name) = (light.id.clone(), light.name.clone());
+            bulbs.push((channel, Bulb { id, name, energizer: false, zone, shown: None, status: "Connecting".into() }));
+        }
+        if bulbs.is_empty() {
+            bail!("The bulbs from setup are gone from the Hue Bridge. Set up Hue again");
+        }
+        Ok(bulbs)
+    }
+
+    async fn stream(&self, bulbs: &[(u8, Bulb)], shared: &Shared, mode: &mut watch::Receiver<Mode>) -> Result<()> {
         self.action("start").context("Couldn't start syncing. Is Hue Sync or another app using the lights?")?;
         let conn = self.connect().await?;
-        crate::note!("Hue: syncing {} bulbs.", self.hue.channels.len());
-        let mut now = ZoneColors::default();
+        crate::note!("Hue: syncing {} bulbs.", bulbs.len());
+        for (_, b) in bulbs {
+            shared.update_bulb(&b.id, |b| b.status = "Following the screen".into());
+        }
+        let mut now = vec![Tone::default(); bulbs.len()];
         let mut tick = tokio::time::interval(Duration::from_millis(40));
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
                 _ = mode.changed() => break,
             }
-            let target = *screen.borrow();
-            for (n, t) in now.iter_mut().zip(target) {
-                ease(n, t, 0.35);
+            let step = shared.settings.borrow().speed.step(40);
+            let mut colors = Vec::with_capacity(bulbs.len());
+            for (now, (channel, bulb)) in now.iter_mut().zip(bulbs) {
+                now.ease(shared.target(&bulb.id, bulb.zone), step);
+                shared.update_bulb(&bulb.id, |b| b.shown = Some(*now));
+                colors.push((*channel, *now));
             }
-            let colors: Vec<_> = self.hue.channels.iter().map(|&(id, zone)| (id, of(&now, zone))).collect();
             conn.write(&packet(&self.hue.area, &colors), Some(Duration::from_secs(2))).await?;
         }
         let _ = conn.close().await;
@@ -274,17 +301,27 @@ impl Bridge {
     }
 
     /// Streams whenever syncing is on, and puts the lights back each time it goes off.
-    pub async fn sync(self, screen: watch::Receiver<ZoneColors>, mut mode: watch::Receiver<Mode>) -> Result<()> {
+    pub async fn sync(self, shared: &Shared) -> Result<()> {
+        let mut mode = shared.mode.subscribe();
+        let bulbs = self.bulbs()?;
+        for (_, bulb) in &bulbs {
+            shared.add_bulb(bulb.clone());
+        }
         while *mode.wait_for(|m| *m != Mode::Idle).await? == Mode::Sync {
-            self.sync_once(&screen, &mut mode).await?;
+            self.sync_once(&bulbs, shared, &mut mode).await?;
         }
         Ok(())
     }
 
-    async fn sync_once(&self, screen: &watch::Receiver<ZoneColors>, mode: &mut watch::Receiver<Mode>) -> Result<()> {
+    async fn sync_once(&self, bulbs: &[(u8, Bulb)], shared: &Shared, mode: &mut watch::Receiver<Mode>) -> Result<()> {
         let before: Vec<_> = self.hue.lights.iter().map(|id| Ok((id, self.state(id)?))).collect::<Result<_>>()?;
         while *mode.borrow() == Mode::Sync {
-            if let Err(e) = self.stream(screen, mode).await {
+            let result = self.stream(bulbs, shared, mode).await;
+            let status = result.as_ref().err().map_or("Not following".into(), |e| format!("{e:#}"));
+            for (_, bulb) in bulbs {
+                shared.update_bulb(&bulb.id, |b| (b.shown, b.status) = (None, status.clone()));
+            }
+            if let Err(e) = result {
                 crate::note!("Hue: {e:#}. Trying again in 5 seconds.");
                 let _ = self.action("stop");
                 tokio::select! {
@@ -307,13 +344,14 @@ fn from_hex(text: &str) -> Result<Vec<u8>> {
     (0..text.len()).step_by(2).map(|i| Ok(u8::from_str_radix(text.get(i..i + 2).context("Bad key")?, 16)?)).collect()
 }
 
-/// One HueStream v2 message: header, area id, then channel number and 16-bit RGB for each channel.
-fn packet(area: &str, colors: &[(u8, Rgb)]) -> Vec<u8> {
-    let mut out = b"HueStream\x02\x00\x00\x00\x00\x00\x00".to_vec();
+/// One HueStream v2 message: header, area id, then the channel number, 16-bit chart position and brightness of each bulb.
+fn packet(area: &str, colors: &[(u8, Tone)]) -> Vec<u8> {
+    let mut out = b"HueStream\x02\x00\x00\x00\x00\x01\x00".to_vec();
     out.extend(area.as_bytes());
-    for (channel, rgb) in colors {
+    for (channel, tone) in colors {
         out.push(*channel);
-        for c in rgb {
+        let (x, y) = tone.xy();
+        for c in [x, y, tone.level] {
             out.extend(((c.clamp(0.0, 1.0) * 65535.0) as u16).to_be_bytes());
         }
     }
@@ -326,11 +364,13 @@ mod tests {
 
     #[test]
     fn packet_layout() {
-        let p = packet("12345678-1234-1234-1234-123456789012", &[(0, [1., 0., 0.]), (2, [0., 0.5, 2.])]);
+        let p = packet("12345678-1234-1234-1234-123456789012", &[(0, Tone::from_screen([1., 0., 0.])), (2, Tone { color: [0., 0., 1.], level: 2.0 })]);
         assert_eq!(p.len(), 16 + 36 + 2 * 7);
         assert_eq!(&p[..11], b"HueStream\x02\x00");
-        assert_eq!(p[52..59], [0, 255, 255, 0, 0, 0, 0]);
-        assert_eq!(p[59..], [2, 0, 0, 127, 255, 255, 255]);
+        assert_eq!(p[14], 1);
+        // Red is at 0.64, 0.33 in the chart and blue at 0.15, 0.06.
+        assert_eq!((p[52], p[53], p[55], &p[57..59]), (0, 163, 84, &[255, 255][..]));
+        assert_eq!((p[59], p[60], p[62], &p[64..]), (2, 38, 15, &[255, 255][..]));
     }
 
     /// Needs a finished Hue setup, and moves the real lights for 8 seconds:
@@ -339,14 +379,21 @@ mod tests {
     #[ignore]
     async fn real_hue() {
         let bridge = Bridge::open(crate::Store::load().unwrap().hue.unwrap()).unwrap();
-        let (stop, mut stopped) = watch::channel(Mode::Sync);
+        let shared = Shared::new(crate::settings::load(), tokio::runtime::Handle::current());
+        let mut stopped = shared.mode.subscribe();
+        let bulbs = bridge.bulbs().unwrap();
+        println!("{bulbs:?}");
+        for (_, b) in &bulbs {
+            shared.add_bulb(b.clone());
+        }
         let before: Vec<_> = bridge.hue.lights.iter().map(|id| (id.clone(), bridge.state(id).unwrap())).collect();
-        let screen = crate::screen::watch();
+        let stop = shared.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(8)).await;
-            stop.send_replace(Mode::Quit);
+            println!("{:?}", stop.bulbs());
+            stop.quit(false);
         });
-        let result = bridge.stream(&screen, &mut stopped).await;
+        let result = bridge.stream(&bulbs, &shared, &mut stopped).await;
         let early = *stopped.borrow() == Mode::Sync;
         let _ = bridge.action("stop");
         for (id, state) in before {

@@ -1,13 +1,100 @@
-//! Reads the main screen through DXGI and shrinks it on the graphics card, so the CPU only sees a tiny picture.
-use crate::color::{ZoneColors, zone_colors};
-use std::time::Duration;
+//! Reads the screens through DXGI and shrinks them on the graphics card, so the CPU only sees tiny pictures.
+use crate::{
+    Mode,
+    color::{Tones, join, tones},
+    settings::Settings,
+};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Devices::Display::*;
+use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_SRV_DIMENSION_TEXTURE2D};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, Result};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct Found {
+    screen: Screen,
+    left: i32,
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput1,
+}
+
+fn text(wide: &[u16]) -> String {
+    String::from_utf16_lossy(&wide[..wide.iter().position(|c| *c == 0).unwrap_or(wide.len())])
+}
+
+/// Windows' short name for each screen (\\.\DISPLAY1) with the name its maker gave it.
+fn names() -> Vec<(String, String)> {
+    unsafe {
+        let (mut paths, mut modes) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != ERROR_SUCCESS {
+            return vec![];
+        }
+        let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, path.as_mut_ptr(), &mut modes, mode.as_mut_ptr(), None) != ERROR_SUCCESS {
+            return vec![];
+        }
+        path.truncate(paths as usize);
+        path.iter()
+            .map(|p| {
+                let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                source.header.size = size_of_val(&source) as u32;
+                source.header.adapterId = p.sourceInfo.adapterId;
+                source.header.id = p.sourceInfo.id;
+                DisplayConfigGetDeviceInfo(&mut source.header);
+                let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+                target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                target.header.size = size_of_val(&target) as u32;
+                target.header.adapterId = p.targetInfo.adapterId;
+                target.header.id = p.targetInfo.id;
+                DisplayConfigGetDeviceInfo(&mut target.header);
+                (text(&source.viewGdiDeviceName), text(&target.monitorFriendlyDeviceName))
+            })
+            .collect()
+    }
+}
+
+/// Connected screens from left to right.
+fn find() -> Result<Vec<Found>> {
+    let names = names();
+    let mut found: Vec<Found> = Vec::new();
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        for a in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            for o in 0.. {
+                let Ok(output) = adapter.EnumOutputs(o) else { break };
+                let desc = output.GetDesc()?;
+                let short = text(&desc.DeviceName);
+                let known = names.iter().find(|(s, n)| *s == short && !n.is_empty()).map(|(_, n)| n.clone());
+                let mut name = known.unwrap_or_else(|| short.trim_start_matches(r"\\.\").to_string());
+                if found.iter().any(|f| f.screen.name == name) {
+                    name = format!("{name} ({})", short.trim_start_matches(r"\\.\"));
+                }
+                let r = desc.DesktopCoordinates;
+                let screen = Screen { name, width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 };
+                found.push(Found { screen, left: r.left, adapter: adapter.clone(), output: output.cast()? });
+            }
+        }
+    }
+    found.sort_by_key(|f| f.left);
+    Ok(found)
+}
+
+pub fn list() -> Vec<Screen> {
+    find().map(|f| f.into_iter().map(|f| f.screen).collect()).unwrap_or_default()
+}
 
 struct Capture {
     context: ID3D11DeviceContext,
@@ -21,12 +108,12 @@ struct Capture {
 }
 
 impl Capture {
-    fn new() -> Result<Self> {
+    fn new(found: &Found) -> Result<Self> {
         unsafe {
             let (mut device, mut context) = (None, None);
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                &found.adapter.cast::<IDXGIAdapter>()?,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -36,10 +123,8 @@ impl Capture {
                 Some(&mut context),
             )?;
             let (device, context) = (device.unwrap(), context.unwrap());
-            let adapter = device.cast::<IDXGIDevice>()?.GetAdapter()?;
-            // shortcut: the first screen of the default graphics card, add a choice when a second screen matters.
-            let output: IDXGIOutput1 = adapter.EnumOutputs(0)?.cast()?;
-            let duplication = output.DuplicateOutput(&device)?;
+            // shortcut: a screen turned to portrait is read unturned, turn the zones with GetDesc().Rotation if one is used.
+            let duplication = found.output.DuplicateOutput(&device)?;
             let mode = duplication.GetDesc().ModeDesc;
 
             let mut level = 0;
@@ -52,7 +137,7 @@ impl Capture {
                 Height: mode.Height,
                 MipLevels: level + 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: DXGI_FORMAT_B8G8R8A8_TYPELESS,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
@@ -62,8 +147,14 @@ impl Capture {
             let mut mips = None;
             device.CreateTexture2D(&desc, None, Some(&mut mips))?;
             let mips = mips.unwrap();
+            // Seen as sRGB, the card mixes real light while shrinking.
+            let look = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: level + 1 } },
+            };
             let mut view = None;
-            device.CreateShaderResourceView(&mips, None, Some(&mut view))?;
+            device.CreateShaderResourceView(&mips, Some(&look), Some(&mut view))?;
             let small = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: height,
@@ -89,8 +180,8 @@ impl Capture {
         }
     }
 
-    /// The zone colours, or None when the picture hasn't changed.
-    fn colors(&self) -> Result<Option<ZoneColors>> {
+    /// The tones, or None when the picture hasn't changed.
+    fn look(&self) -> Result<Option<Tones>> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut frame = None;
@@ -110,29 +201,53 @@ impl Capture {
             self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             let pitch = map.RowPitch as usize;
             let bytes = std::slice::from_raw_parts(map.pData as *const u8, pitch * (self.height - 1) + self.width * 4);
-            let colors = zone_colors(bytes, self.width, self.height, pitch);
+            let tones = tones(bytes, self.width, self.height, pitch);
             self.context.Unmap(&self.staging, 0);
-            Ok(Some(colors))
+            Ok(Some(tones))
         }
     }
 }
 
+/// Starts reading the chosen screen, or all of them if it's empty or not connected. False: some couldn't be read.
+fn open(chosen: &str) -> (Vec<(Capture, Tones)>, bool) {
+    let mut found = find().unwrap_or_default();
+    if found.iter().any(|f| f.screen.name == chosen) {
+        found.retain(|f| f.screen.name == chosen);
+    }
+    let captures: Vec<_> = found.iter().filter_map(|f| Some((Capture::new(f).ok()?, Tones::default()))).collect();
+    let all = !captures.is_empty() && captures.len() == found.len();
+    (captures, all)
+}
+
 /// Keeps the channel up to date about 25 times a second, until nobody listens any more.
-pub fn watch() -> watch::Receiver<ZoneColors> {
-    let (tx, rx) = watch::channel(ZoneColors::default());
+pub fn watch(settings: watch::Receiver<Settings>, mode: watch::Receiver<Mode>) -> watch::Receiver<Tones> {
+    let (tx, rx) = watch::channel(Tones::default());
     std::thread::spawn(move || {
         while !tx.is_closed() {
             // Windows ends the capture on a lock screen, a resolution change or a switch to full screen: start again.
-            let lost = Capture::new().and_then(|capture| {
-                while !tx.is_closed() {
-                    if let Some(colors) = capture.colors()? {
-                        tx.send_replace(colors);
-                    }
-                    std::thread::sleep(Duration::from_millis(40));
+            let chosen = settings.borrow().screen.clone();
+            let (mut screens, all) = open(&chosen);
+            let retry = (!all).then(|| Instant::now() + Duration::from_secs(3));
+            let mut lost = screens.is_empty();
+            while !lost && !tx.is_closed() && settings.borrow().screen == chosen && retry.is_none_or(|t| Instant::now() < t) {
+                if *mode.borrow() == Mode::Idle {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
                 }
-                Ok(())
-            });
-            if lost.is_err() {
+                let mut changed = false;
+                for (capture, last) in &mut screens {
+                    match capture.look() {
+                        Ok(Some(new)) => (*last, changed) = (new, true),
+                        Ok(None) => {}
+                        Err(_) => lost = true,
+                    }
+                }
+                if changed {
+                    tx.send_replace(join(&screens.iter().map(|(_, t)| *t).collect::<Vec<_>>()));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if lost {
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
@@ -142,22 +257,31 @@ pub fn watch() -> watch::Receiver<ZoneColors> {
 
 #[cfg(test)]
 mod tests {
-    /// Needs a real screen: cargo test --release real_screen -- --ignored --nocapture
+    use super::*;
+
+    /// Needs real screens: cargo test real_screen -- --ignored --nocapture
     #[test]
     #[ignore]
-    fn real_screen() {
-        let capture = super::Capture::new().unwrap();
-        let (mut frames, mut busy, mut last) = (0, std::time::Duration::ZERO, None);
-        for _ in 0..250 {
-            let start = std::time::Instant::now();
-            if let Some(colors) = capture.colors().unwrap() {
-                frames += 1;
-                last = Some(colors);
+    fn real_screens() {
+        println!("{:?}", list());
+        assert!(!list().is_empty());
+        for chosen in list().into_iter().map(|s| s.name).chain([String::new()]) {
+            let (screens, all) = open(&chosen);
+            assert!(all, "{chosen}: a screen can't be read");
+            let (mut frames, mut busy, mut last) = (0, Duration::ZERO, None);
+            for _ in 0..125 {
+                let start = Instant::now();
+                for (capture, _) in &screens {
+                    if let Some(tones) = capture.look().unwrap() {
+                        frames += 1;
+                        last = Some(tones.map(|t| t.on_screen()));
+                    }
+                }
+                busy += start.elapsed();
+                std::thread::sleep(Duration::from_millis(40));
             }
-            busy += start.elapsed();
-            std::thread::sleep(super::Duration::from_millis(40));
+            println!("\"{chosen}\": {} screens, {frames} new pictures, {:?} each look, last {last:.2?}", screens.len(), busy / 125);
+            assert!(last.is_some());
         }
-        println!("{} x {}, {frames} new frames of 250, {:?} each look, last {last:.2?}", capture.width, capture.height, busy / 250);
-        assert!(last.is_some());
     }
 }
