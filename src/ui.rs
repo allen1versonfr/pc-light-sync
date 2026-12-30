@@ -3,7 +3,7 @@ use crate::{
     Mode,
     color::{Tone, ZONES, Zone},
     homekit, screen, set_mode,
-    settings::{Settings, Speed},
+    settings::{Place, Settings, Speed},
     setup::{self, Setup},
     shared::{Bulb, Shared, lock},
     update,
@@ -61,6 +61,8 @@ pub struct Window {
     selected: Option<String>,
     screens: Vec<screen::Screen>,
     focused: bool,
+    /// What the bulb being dragged followed at first, and on which side it was.
+    held: Option<(Zone, i8)>,
     user_code: String,
     qr: Option<(String, TextureHandle)>,
     paired: bool,
@@ -201,6 +203,7 @@ impl Window {
             selected: None,
             screens: screen::list(),
             focused: true,
+            held: None,
             user_code: String::new(),
             qr: None,
             paired: false,
@@ -539,68 +542,98 @@ impl Window {
         egui::ScrollArea::vertical().id_salt("log").max_height(330.0).stick_to_bottom(true).show(ui, |ui| ui.label(small(&self.log)));
     }
 
-    /// The room from above, with the screens and bulbs in their live colours.
+    /// The room from above, with the screens and bulbs in their live colours. Both can be dragged to where they really are.
     fn room(&mut self, ui: &mut Ui) {
-        let area = ui.available_rect_before_wrap().shrink(28.0);
-        let side = vec2(area.width().min(area.height() * 0.95), area.height().min(area.width() * 1.05));
-        let room = Rect::from_center_size(area.center(), side);
-        let at = |x: f32, y: f32| room.min + vec2(x, y) * room.size();
-        let bulbs = self.shared.bulbs();
+        self.room_controls(ui);
         let settings = self.shared.settings.borrow().clone();
+        let area = ui.available_rect_before_wrap().shrink2(vec2(28.0, 20.0));
+        let [wide, deep] = settings.room;
+        let foot = (area.width() / wide).min(area.height() / deep);
+        let room = Rect::from_center_size(area.center(), vec2(wide, deep) * foot);
+        let at = |[x, y]: Place| room.min + vec2(x, y) * room.size();
+        let bulbs = self.shared.bulbs();
         let tones = *self.shared.screen.borrow();
         let p = ui.painter().clone();
         p.rect_stroke(room, 2, Stroke::new(3.0, LINE), StrokeKind::Outside);
         // The window, on the right.
-        p.line_segment([at(1.0, 0.36), at(1.0, 0.72)] , Stroke::new(3.0, ROOM));
+        p.line_segment([at([1.0, 0.36]), at([1.0, 0.72])], Stroke::new(3.0, ROOM));
         for x in [-3.0, 3.0] {
-            p.line_segment([at(1.0, 0.36) + vec2(x, 0.0), at(1.0, 0.72) + vec2(x, 0.0)], Stroke::new(1.5, LINE));
+            p.line_segment([at([1.0, 0.36]) + vec2(x, 0.0), at([1.0, 0.72]) + vec2(x, 0.0)], Stroke::new(1.5, LINE));
         }
         let label = |pos: Pos2, align: Align2, text: &str| p.text(pos, align, text, FontId::proportional(13.0), QUIET);
+        label(at([1.0, 0.54]) + vec2(-10.0, 0.0), Align2::RIGHT_CENTER, "Window");
 
-        // The desk with the screens, bigger than life because their colours are what the bulbs follow.
-        let desk = Rect::from_min_max(at(0.2, 0.2), at(0.8, 0.5));
-        p.rect_filled(desk, 4, PANEL);
-        let used: Vec<_> = self.screens.iter().filter(|d| settings.screen.is_empty() || settings.screen == d.name).collect();
-        let count = used.len().max(1);
-        let picture = desk.shrink(14.0).with_max_y(desk.top() + desk.height() * 0.66);
-        for i in 0..count {
-            let width = picture.width() / count as f32;
-            let one = Rect::from_min_size(picture.min + vec2(width * i as f32, 0.0), vec2(width, picture.height())).shrink2(vec2(3.0, 0.0));
+        // shortcut: every screen is drawn 2 feet wide, about a 27 inch one. Read the real size if someone's look wrong.
+        let size = vec2(2.0, 1.125) * foot.max(36.0);
+        let names: Vec<_> = self.screens.iter().map(|d| d.name.as_str()).collect();
+        let places: Vec<_> = names.iter().enumerate().map(|(i, name)| settings.screen_place(name, i, names.len())).collect();
+        let all = !names.contains(&settings.screen.as_str());
+        let used: Vec<_> = settings.left_to_right(&names).into_iter().filter(|i| all || names[*i] == settings.screen).collect();
+        let standing = places.iter().fold(Rect::NOTHING, |r, place| r.union(Rect::from_center_size(at(*place), size)));
+        if !places.is_empty() {
+            let you = pos2(standing.center().x, standing.bottom() + 56.0);
+            p.circle_stroke(you, 15.0, Stroke::new(1.5, LINE));
+            label(you + vec2(0.0, 27.0), Align2::CENTER_CENTER, "You");
+        }
+        let mut moved = None;
+        for (i, name) in names.iter().enumerate() {
+            let one = Rect::from_center_size(at(places[i]), size);
             p.rect_filled(one, 2, ROOM);
             let part = |x0: f32, y0: f32, x1: f32, y1: f32, zone: Zone| {
                 let part = Rect::from_min_max(one.min + vec2(x0, y0) * one.size(), one.min + vec2(x1, y1) * one.size());
                 p.rect_filled(part, 0, paint(tones[zone as usize]));
             };
-            if i == 0 {
+            if used.first() == Some(&i) {
                 part(0.0, 0.0, 0.28, 1.0, Zone::Left);
             }
-            part(0.3, 0.0, 0.7, 1.0, Zone::Middle);
-            if i == count - 1 {
+            if used.contains(&i) {
+                part(0.3, 0.0, 0.7, 1.0, Zone::Middle);
+            }
+            if used.last() == Some(&i) {
                 part(0.72, 0.0, 1.0, 0.32, Zone::RightTop);
                 part(0.72, 0.34, 1.0, 0.66, Zone::RightMiddle);
                 part(0.72, 0.68, 1.0, 1.0, Zone::RightBottom);
             }
-            p.rect_stroke(one, 2, Stroke::new(1.5, LINE), StrokeKind::Outside);
+            let spot = ui.interact(one, ui.scope_id().with(("screen", name)), Sense::click_and_drag());
+            spot.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} in the room")));
+            let lit = spot.has_focus() || spot.hovered() || spot.dragged();
+            p.rect_stroke(one, 2, if lit { Stroke::new(2.0, AMBER) } else { Stroke::new(1.5, LINE) }, StrokeKind::Outside);
+            label(one.center_bottom() + vec2(0.0, 11.0), Align2::CENTER_CENTER, name);
+            if let Some(place) = drag(ui, &spot, places[i], room) {
+                moved = Some((name.to_string(), place));
+            }
+            spot.on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text(if used.contains(&i) { "Drag it to where it stands. The order from left to right decides which bulbs follow it." } else { "Not used. Drag it to where it stands." });
         }
-        label(pos2(desk.center().x, desk.bottom() - 22.0), Align2::CENTER_CENTER, if count > 1 { "Your screens, left to right" } else { "Your screen" });
-        p.circle_stroke(at(0.5, 0.6), 17.0, Stroke::new(1.5, LINE));
-        label(at(0.5, 0.6) + vec2(0.0, 30.0), Align2::CENTER_CENTER, "You");
-        label(at(1.0, 0.54) + vec2(-10.0, 0.0), Align2::RIGHT_CENTER, "Window");
+        if let Some((name, place)) = moved {
+            self.change(|s| {
+                s.screens.insert(name, place);
+            });
+        }
 
-        let place = |zone: Zone| match zone {
-            Zone::RightTop => at(0.94, 0.1),
-            Zone::RightMiddle => at(0.94, 0.26),
-            Zone::RightBottom => at(0.94, 0.8),
-            Zone::Middle => at(0.5, 0.06),
-            Zone::Left => at(0.06, 0.94),
+        let usual = |zone: Zone| match zone {
+            Zone::RightTop => [0.94, 0.1],
+            Zone::RightMiddle => [0.94, 0.26],
+            Zone::RightBottom => [0.94, 0.8],
+            Zone::Middle => [0.5, 0.06],
+            Zone::Left => [0.06, 0.94],
         };
+        // Only the screens in use decide what is left and right of them.
+        let span = used.iter().fold(Rect::NOTHING, |r, i| r.union(Rect::from_center_size(at(places[*i]), size)));
+        let side = |[x, _]: Place| (at([x, 0.0]).x > span.right()) as i8 - (at([x, 0.0]).x < span.left()) as i8;
         let mut taken = [0.0f32; 5];
         for bulb in &bulbs {
-            let zone = settings.bulb(&bulb.id).zone.unwrap_or(bulb.zone);
-            let into = if place(zone).x > room.center().x + 1.0 { -1.0 } else { 1.0 };
-            let pos = place(zone) + vec2(44.0 * taken[zone as usize] * into, 0.0);
-            taken[zone as usize] += 1.0;
-            let spot = ui.interact(Rect::from_center_size(pos, Vec2::splat(44.0)), ui.scope_id().with(&bulb.id), Sense::click());
+            let mine = settings.bulb(&bulb.id);
+            let zone = mine.zone.unwrap_or(bulb.zone);
+            let place = mine.place.unwrap_or_else(|| {
+                // From setup, so a bulb doesn't jump on the map when something else is chosen for it to follow.
+                let [x, y] = usual(bulb.zone);
+                let step = taken[bulb.zone as usize] * 0.08;
+                taken[bulb.zone as usize] += 1.0;
+                [if x > 0.6 { x - step } else { x + step }, y]
+            });
+            let pos = at(place);
+            let spot = ui.interact(Rect::from_center_size(pos, Vec2::splat(44.0)), ui.scope_id().with(&bulb.id), Sense::click_and_drag());
             let picked = self.selected.as_deref() == Some(&bulb.id);
             spot.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, picked, format!("{} in the room", bulb.name)));
             if let Some(tone) = bulb.shown {
@@ -610,17 +643,81 @@ impl Window {
                 }
             }
             p.circle(pos, 13.0, bulb.shown.map_or(ROOM, paint), Stroke::new(1.5, LINE));
-            if picked || spot.has_focus() || spot.hovered() {
+            if picked || spot.has_focus() || spot.hovered() || spot.dragged() {
                 p.circle_stroke(pos, 19.0, Stroke::new(2.0, AMBER));
             }
-            if spot.on_hover_text(format!("{}\n{}\n{}", bulb.name, zone_name(zone), bulb.status)).clicked() {
+            if spot.drag_started() {
+                self.held = Some((zone, side(place)));
+            } else if spot.drag_stopped() {
+                self.held = None;
+            }
+            if let Some(new) = drag(ui, &spot, place, room) {
+                // Compared with the start of the drag, so passing over the middle on the way doesn't count.
+                let (from, before) = self.held.filter(|_| spot.dragged()).unwrap_or((zone, side(place)));
+                let zone = follow_after_move(from, before, side(new));
+                self.change(|s| {
+                    let mine = s.bulbs.entry(bulb.id.clone()).or_default();
+                    (mine.place, mine.zone) = (Some(new), Some(zone));
+                });
+            }
+            let spot = spot.on_hover_cursor(egui::CursorIcon::Grab);
+            if spot.on_hover_text(format!("{}\n{}\n{}\nDrag it to where it is.", bulb.name, zone_name(zone), bulb.status)).clicked() {
                 self.selected = (!picked).then(|| bulb.id.clone());
                 self.page = Page::Main;
             }
         }
         if bulbs.is_empty() {
-            label(at(0.5, 0.8), Align2::CENTER_CENTER, "Your bulbs show up here after setup.");
+            label(at([0.5, 0.8]), Align2::CENTER_CENTER, "Your bulbs show up here after setup.");
         }
+    }
+
+    fn room_controls(&mut self, ui: &mut Ui) {
+        let old = self.shared.settings.borrow().room;
+        let mut new = old;
+        Frame::new().inner_margin(Margin { left: 28, right: 28, top: 16, bottom: 0 }).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (value, name) in new.iter_mut().zip(["Room width", "Room depth"]) {
+                    let label = ui.label(name);
+                    ui.add(egui::DragValue::new(value).range(5.0..=40.0).speed(0.05).max_decimals(1).suffix(" ft")).labelled_by(label.id);
+                }
+                ui.label(small(format!("{:.0} sq ft", new[0] * new[1])));
+                if ui.button("Reset places").on_hover_text("Puts the screens and bulbs back where they were drawn at first. What each bulb follows stays.").clicked() {
+                    self.change(|s| {
+                        s.screens.clear();
+                        s.bulbs.values_mut().for_each(|b| b.place = None);
+                    });
+                }
+            });
+            ui.label(small("Drag the screens and bulbs to where they are. A bulb moved to another side of the screens follows that side."));
+        });
+        if new != old {
+            self.change(|s| s.room = new);
+        }
+    }
+}
+
+/// The new place of something moved with the mouse, or with the arrow keys while it has the focus.
+fn drag(ui: &Ui, spot: &egui::Response, [x, y]: Place, room: Rect) -> Option<Place> {
+    let mut by = spot.drag_delta() / room.size();
+    if spot.has_focus() {
+        let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(spot.id, arrows));
+        ui.input(|i| {
+            for (key, step) in [(Key::ArrowLeft, vec2(-0.01, 0.0)), (Key::ArrowRight, vec2(0.01, 0.0)), (Key::ArrowUp, vec2(0.0, -0.01)), (Key::ArrowDown, vec2(0.0, 0.01))] {
+                by += step * i.num_presses(key) as f32;
+            }
+        });
+    }
+    (by != Vec2::ZERO).then(|| [(x + by.x).clamp(0.02, 0.98), (y + by.y).clamp(0.02, 0.98)])
+}
+
+/// What a bulb follows after a move. Sides are -1 for left of the screens, 0 for between their edges and 1 for right.
+fn follow_after_move(zone: Zone, before: i8, after: i8) -> Zone {
+    match after {
+        _ if before == after => zone,
+        -1 => Zone::Left,
+        0 => Zone::Middle,
+        _ => Zone::RightMiddle,
     }
 }
 
@@ -687,5 +784,18 @@ impl eframe::App for Window {
             egui::CentralPanel::default().frame(frame).show(ui, |ui| panel(ui, self));
         }
         ui.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bulb_only_changes_what_it_follows_when_it_changes_sides() {
+        assert_eq!(follow_after_move(Zone::RightTop, 1, 1), Zone::RightTop);
+        assert_eq!(follow_after_move(Zone::RightTop, 1, -1), Zone::Left);
+        assert_eq!(follow_after_move(Zone::Left, -1, 0), Zone::Middle);
+        assert_eq!(follow_after_move(Zone::Left, 0, 1), Zone::RightMiddle);
     }
 }

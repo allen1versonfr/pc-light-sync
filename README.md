@@ -37,6 +37,10 @@ were.
 | Colour | 100% is as on the screen |
 | Speed | how quickly the lights change |
 
+In the drawing of the room, set the room's size and drag the screens and bulbs to where they are. The order of the screens
+from left to right decides which one the left and right bulbs follow. A bulb moved to another side of the screens follows
+that side.
+
 There are a few commands for a terminal too: `scan` (lists the Hue Bridge and Tuya devices on this network and changes
 nothing), `update`, `undo-update`, `log` and `version`.
 

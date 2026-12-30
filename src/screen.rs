@@ -97,6 +97,7 @@ pub fn list() -> Vec<Screen> {
 }
 
 struct Capture {
+    name: String,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     mips: ID3D11Texture2D,
@@ -168,6 +169,7 @@ impl Capture {
             let mut staging = None;
             device.CreateTexture2D(&small, None, Some(&mut staging))?;
             Ok(Self {
+                name: found.screen.name.clone(),
                 context,
                 duplication,
                 mips,
@@ -243,7 +245,9 @@ pub fn watch(settings: watch::Receiver<Settings>, mode: watch::Receiver<Mode>) -
                     }
                 }
                 if changed {
-                    tx.send_replace(join(&screens.iter().map(|(_, t)| *t).collect::<Vec<_>>()));
+                    let names: Vec<_> = screens.iter().map(|(c, _)| c.name.as_str()).collect();
+                    let order = settings.borrow().left_to_right(&names);
+                    tx.send_replace(join(&order.into_iter().map(|i| screens[i].1).collect::<Vec<_>>()));
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }

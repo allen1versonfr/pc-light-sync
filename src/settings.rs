@@ -24,10 +24,15 @@ impl Speed {
     }
 }
 
+/// Across and down the room seen from above, each 0 to 1. The wall behind the screens is at the top.
+pub type Place = [f32; 2];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BulbSettings {
     pub zone: Option<Zone>,
+    /// Where it was dragged to in the room.
+    pub place: Option<Place>,
     /// 0 to 1.
     pub brightness: f32,
     /// For Energizer bulbs that ignore the usual fast colour commands.
@@ -36,7 +41,7 @@ pub struct BulbSettings {
 
 impl Default for BulbSettings {
     fn default() -> Self {
-        Self { zone: None, brightness: 1.0, plain: false }
+        Self { zone: None, place: None, brightness: 1.0, plain: false }
     }
 }
 
@@ -54,6 +59,10 @@ pub struct Settings {
     pub speed: Speed,
     pub look_for_updates: bool,
     pub show_room: bool,
+    /// Width and depth in feet.
+    pub room: [f32; 2],
+    /// Where screens were dragged to, by name.
+    pub screens: BTreeMap<String, Place>,
     pub bulbs: BTreeMap<String, BulbSettings>,
 }
 
@@ -67,6 +76,8 @@ impl Default for Settings {
             speed: Speed::Normal,
             look_for_updates: true,
             show_room: true,
+            room: [11.0, 12.0],
+            screens: BTreeMap::new(),
             bulbs: BTreeMap::new(),
         }
     }
@@ -75,6 +86,22 @@ impl Default for Settings {
 impl Settings {
     pub fn bulb(&self, id: &str) -> BulbSettings {
         self.bulbs.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Where a screen stands. `index` counts from the left as Windows has them, which is used until it is dragged.
+    pub fn screen_place(&self, name: &str, index: usize, count: usize) -> Place {
+        let middle = (count as f32 - 1.0) / 2.0;
+        self.screens.get(name).copied().unwrap_or([0.5 + (index as f32 - middle) * 0.22, 0.25])
+    }
+
+    /// The indexes of the screens, given as Windows has them, from left to right in the room.
+    pub fn left_to_right(&self, names: &[&str]) -> Vec<usize> {
+        let mut order: Vec<_> = (0..names.len()).collect();
+        order.sort_by(|a, b| {
+            let x = |i: usize| self.screen_place(names[i], i, names.len())[0];
+            x(*a).total_cmp(&x(*b))
+        });
+        order
     }
 }
 
@@ -120,6 +147,15 @@ mod tests {
         assert_eq!((s.screen.as_str(), s.lift, s.bulb("x").brightness), ("A", 0.6, 1.0));
         assert_eq!(s.bulb("x").zone, Some(Zone::Left));
         assert_eq!(s.bulb("unknown"), BulbSettings::default());
+    }
+
+    #[test]
+    fn dragged_screens_change_order() {
+        let mut s = Settings::default();
+        assert_eq!(s.left_to_right(&["A", "B", "C"]), [0, 1, 2]);
+        s.screens.insert("A".into(), [0.9, 0.2]);
+        assert_eq!(s.left_to_right(&["A", "B", "C"]), [1, 2, 0]);
+        assert_eq!(s.left_to_right(&["A"]), [0]);
     }
 
     #[test]

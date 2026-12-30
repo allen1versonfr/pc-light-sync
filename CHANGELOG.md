@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0] - 2026-12-30
+
+### Added
+- Screens and bulbs can be dragged to their real place in the room drawing, or moved with the arrow keys.
+- With several screens, their order in the room decides which one is left and which is right.
+- A bulb moved to another side of the screens follows that side. Its Follows list can still say otherwise.
+- The room's width and depth can be set, and the drawing is to scale.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

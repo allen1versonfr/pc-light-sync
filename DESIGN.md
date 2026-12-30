@@ -11,6 +11,8 @@ The owner chose a small control panel together with a map of the room, and closi
 - **Segoe UI**: Windows' own typeface, as this sits among Windows' settings.
 - **The panel comes first, the map can be hidden**: the switch and the screen choice are what gets used daily.
 - **The map shows light around the bulbs**: that light is what the app makes. Nothing else glows.
+- **The map is to scale and everything in it moves**: it has to look like the real room to be useful. The arrow keys move
+  what has the focus.
 - **Plain lists, no cards**: there is one kind of thing per section.
 - **No animation**: only the live colours move.
 - **Every setting that isn't obvious has a `?`** with its explanation. Add or change it together with the setting.
