@@ -1,5 +1,8 @@
 //! Philips Hue over the local network: setup by web calls, colours by the encrypted Entertainment stream.
-use crate::color::{Rgb, Zone, ZoneColors, ease, of};
+use crate::{
+    Mode,
+    color::{Rgb, Zone, ZoneColors, ease, of},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -248,16 +251,16 @@ impl Bridge {
         Ok(tokio::time::timeout(Duration::from_secs(8), handshake).await.map_err(|_| anyhow!("The Hue stream didn't start"))??)
     }
 
-    async fn stream(&self, screen: &watch::Receiver<ZoneColors>, stop: &mut watch::Receiver<bool>) -> Result<()> {
+    async fn stream(&self, screen: &watch::Receiver<ZoneColors>, mode: &mut watch::Receiver<Mode>) -> Result<()> {
         self.action("start").context("Couldn't start syncing. Is Hue Sync or another app using the lights?")?;
         let conn = self.connect().await?;
-        println!("Hue: syncing {} bulbs.", self.hue.channels.len());
+        crate::note!("Hue: syncing {} bulbs.", self.hue.channels.len());
         let mut now = ZoneColors::default();
         let mut tick = tokio::time::interval(Duration::from_millis(40));
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
-                _ = stop.changed() => break,
+                _ = mode.changed() => break,
             }
             let target = *screen.borrow();
             for (n, t) in now.iter_mut().zip(target) {
@@ -270,23 +273,30 @@ impl Bridge {
         Ok(())
     }
 
-    /// Streams until told to stop, reconnecting after a drop, then puts the lights back.
-    pub async fn sync(self, screen: watch::Receiver<ZoneColors>, mut stop: watch::Receiver<bool>) -> Result<()> {
+    /// Streams whenever syncing is on, and puts the lights back each time it goes off.
+    pub async fn sync(self, screen: watch::Receiver<ZoneColors>, mut mode: watch::Receiver<Mode>) -> Result<()> {
+        while *mode.wait_for(|m| *m != Mode::Idle).await? == Mode::Sync {
+            self.sync_once(&screen, &mut mode).await?;
+        }
+        Ok(())
+    }
+
+    async fn sync_once(&self, screen: &watch::Receiver<ZoneColors>, mode: &mut watch::Receiver<Mode>) -> Result<()> {
         let before: Vec<_> = self.hue.lights.iter().map(|id| Ok((id, self.state(id)?))).collect::<Result<_>>()?;
-        while !*stop.borrow() {
-            if let Err(e) = self.stream(&screen, &mut stop).await {
-                eprintln!("Hue: {e:#}. Trying again in 5 seconds.");
+        while *mode.borrow() == Mode::Sync {
+            if let Err(e) = self.stream(screen, mode).await {
+                crate::note!("Hue: {e:#}. Trying again in 5 seconds.");
                 let _ = self.action("stop");
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = stop.changed() => {}
+                    _ = mode.changed() => {}
                 }
             }
         }
         let _ = self.action("stop");
         for (id, state) in before {
             if let Err(e) = self.set(id, state) {
-                eprintln!("Hue: couldn't put a light back: {e:#}");
+                crate::note!("Hue: couldn't put a light back: {e:#}");
             }
         }
         Ok(())
@@ -329,15 +339,15 @@ mod tests {
     #[ignore]
     async fn real_hue() {
         let bridge = Bridge::open(crate::Store::load().unwrap().hue.unwrap()).unwrap();
-        let (stop, mut stopped) = watch::channel(false);
+        let (stop, mut stopped) = watch::channel(Mode::Sync);
         let before: Vec<_> = bridge.hue.lights.iter().map(|id| (id.clone(), bridge.state(id).unwrap())).collect();
         let screen = crate::screen::watch();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(8)).await;
-            stop.send_replace(true);
+            stop.send_replace(Mode::Quit);
         });
         let result = bridge.stream(&screen, &mut stopped).await;
-        let early = !*stopped.borrow();
+        let early = *stopped.borrow() == Mode::Sync;
         let _ = bridge.action("stop");
         for (id, state) in before {
             bridge.set(&id, state).unwrap();

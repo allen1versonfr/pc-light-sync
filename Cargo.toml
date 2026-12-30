@@ -1,16 +1,18 @@
 [package]
 name = "pc-light-sync"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Makes room lights follow the PC screen: Philips Hue (fast) and Tuya bulbs (slow)"
 
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
-async-trait = "0.1"
 base64 = "0.22"
+edgelink-libmdns = "=0.6.3"
+hap = { package = "edgelink-hap", version = "=0.1.1" }
 hmac = "0.12"
 keyring = { version = "3", features = ["windows-native"] }
+log = "0.4"
 md-5 = "0.10"
 qrcode = { version = "0.15", default-features = false }
 rustuya-tokio = "0.4.7"
@@ -22,7 +24,13 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 webrtc-dtls = "0.12"
-webrtc-util = { version = "0.11", default-features = false, features = ["conn"] }
+
+[patch.crates-io]
+# Adds the one network record that pairing by QR code needs. Remove once edgelink-hap announces "sh" itself.
+edgelink-libmdns = { path = "vendor/edgelink-libmdns" }
+
+[dev-dependencies]
+hap-controller = "3.3"
 
 [dependencies.windows]
 version = "0.101"
@@ -32,4 +40,5 @@ features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_System_SystemInformation",
 ]

@@ -85,6 +85,14 @@ pub fn hsv([r, g, b]: Rgb) -> (f32, f32, f32) {
     (h * 60.0, if max == 0.0 { 0.0 } else { d / max }, max)
 }
 
+/// The reverse of `hsv`.
+pub fn rgb(h: f32, s: f32, v: f32) -> Rgb {
+    [5.0, 3.0, 1.0].map(|n: f32| {
+        let k = (n + h / 60.0).rem_euclid(6.0);
+        v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +129,8 @@ mod tests {
         assert_eq!(hsv([0., 0.5, 0.]), (120., 1., 0.5));
         assert_eq!(hsv([1., 0., 1.]), (300., 1., 1.));
         assert_eq!(hsv([0., 0., 0.]), (0., 0., 0.));
+        assert_eq!(rgb(0., 1., 1.), [1., 0., 0.]);
+        assert_eq!(rgb(120., 1., 0.5), [0., 0.5, 0.]);
+        assert_eq!(rgb(300., 1., 1.), [1., 0., 1.]);
     }
 }

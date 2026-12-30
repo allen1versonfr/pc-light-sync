@@ -1,5 +1,9 @@
 //! Tuya bulbs (Energizer Smart RGB): keys through one Smart Life QR login, then local control only.
-use crate::color::{Rgb, Zone, ZoneColors, ease, hsv, of};
+use crate::{
+    Mode,
+    color::{Rgb, Zone, ZoneColors, ease, hsv, of, rgb},
+    homekit::Phone,
+};
 use aes_gcm::{Aes128Gcm, KeyInit, aead::Aead};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -45,9 +49,7 @@ pub fn login(user_code: &str) -> Result<Vec<CloudDevice>> {
         .body_mut()
         .read_json()?;
     let token = reply["result"]["qrcode"].as_str().with_context(|| format!("Smart Life refused that user code: {}", reply["msg"]))?;
-    let qr = qrcode::QrCode::new(format!("tuyaSmart--qrLogin?token={token}")).map_err(|e| anyhow!("Couldn't draw the QR code: {e}"))?;
-    use qrcode::render::unicode::Dense1x2;
-    println!("{}", qr.render::<Dense1x2>().dark_color(Dense1x2::Light).light_color(Dense1x2::Dark).build());
+    crate::print_qr(&format!("tuyaSmart--qrLogin?token={token}"))?;
     println!("  >>> In the Smart Life app, tap + (top right), then Scan, and scan this code. <<<\n");
 
     for _ in 0..90 {
@@ -177,6 +179,43 @@ impl Layout {
         }
     }
 
+    /// What a state looks like in the Home app.
+    fn phone(self, dps: &Value) -> Phone {
+        let part = |key: &str, from: usize, to: usize| {
+            dps[key].as_str().and_then(|s| s.get(from..to)).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0) as f32
+        };
+        let (on, white, hue, saturation, value) = match self {
+            Self::New => {
+                let white = dps["21"] == "white";
+                let value = if white { dps["22"].as_f64().unwrap_or(0.0) as f32 } else { part("24", 8, 12) };
+                (&dps["20"], white, part("24", 0, 4), part("24", 4, 8) / 10.0, value / 10.0)
+            }
+            Self::Old => {
+                let white = dps["2"] == "white";
+                let value = if white { dps["3"].as_f64().unwrap_or(0.0) as f32 } else { part("5", 12, 14) };
+                (&dps["1"], white, part("5", 6, 10), part("5", 10, 12) / 2.55, value / 2.55)
+            }
+        };
+        let (hue, saturation) = if white { (0.0, 0.0) } else { (hue, saturation) };
+        Phone { on: on == true, hue, saturation, brightness: value.round().clamp(1.0, 100.0) as i32, asked: 0 }
+    }
+
+    /// The bulb settings for what the Home app asked.
+    fn phone_state(self, p: &Phone) -> Value {
+        if !p.on {
+            return match self {
+                Self::New => json!({"20": false}),
+                Self::Old => json!({"1": false}),
+            };
+        }
+        let mut state = self.start(false);
+        let rgb = rgb(p.hue, p.saturation / 100.0, p.brightness as f32 / 100.0);
+        if let (Some(state), Value::Object(color)) = (state.as_object_mut(), self.color(false, rgb)) {
+            state.extend(color);
+        }
+        state
+    }
+
     /// The part of an earlier state that brings the bulb back to it.
     fn restore(self, before: &Value) -> Value {
         let (switch, mode, white, color) = match self {
@@ -238,38 +277,70 @@ impl Live {
         Ok(self.device.set_dps(self.layout.color(self.music, rgb)).await?)
     }
 
-    pub async fn restore(self) -> Result<()> {
-        let sent = self.device.set_dps(self.layout.restore(&self.before));
+    /// Puts the bulb in `state`. Commands are only queued, so this waits a moment for them to leave.
+    async fn put(&self, state: Value) -> Result<()> {
+        let sent = self.device.set_dps(state);
         tokio::time::timeout(Duration::from_secs(3), sent).await.context("the bulb went away before it could be put back")??;
-        // Commands are only queued, so give this one time to leave before closing.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(())
+    }
+
+    pub async fn restore(self) -> Result<()> {
+        self.put(self.layout.restore(&self.before)).await?;
         self.device.close().await;
         Ok(())
     }
 }
 
-/// Follows the screen slowly until told to stop, then puts the bulb back.
-pub async fn sync(bulb: Bulb, disco: Discovery, screen: watch::Receiver<ZoneColors>, mut stop: watch::Receiver<bool>) -> Result<()> {
+/// Follows the screen slowly while syncing is on, and obeys the Home app. A colour picked on the phone stays until syncing
+/// is switched on again.
+pub async fn sync(
+    bulb: Bulb,
+    disco: Discovery,
+    screen: watch::Receiver<ZoneColors>,
+    mut mode: watch::Receiver<Mode>,
+    phone: watch::Sender<Phone>,
+) -> Result<()> {
     let live = loop {
         tokio::select! {
             live = Live::open(&disco, &bulb.id, &bulb.key, bulb.music, Duration::from_secs(15)) => match live {
                 Ok(live) => break live,
-                Err(e) => eprintln!("{}: {e:#} Trying again in 30 seconds.", bulb.name),
+                Err(e) => crate::note!("{}: {e:#} Trying again in 30 seconds.", bulb.name),
             },
-            _ = stop.changed() => return Ok(()),
+            _ = mode.wait_for(|m| *m == Mode::Quit) => return Ok(()),
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-            _ = stop.changed() => return Ok(()),
+            _ = mode.wait_for(|m| *m == Mode::Quit) => return Ok(()),
         }
     };
-    println!("{}: following the screen.", bulb.name);
+    crate::note!("{}: connected.", bulb.name);
+    // How the bulb should look when it isn't following the screen.
+    let mut rest = live.layout.restore(&live.before);
+    let mut asked = phone.borrow().asked;
+    if asked == 0 {
+        phone.send_replace(live.layout.phone(&live.before));
+    }
     let (mut now, mut sent, mut connected) = ([0.0; 3], Value::Null, false);
+    let (mut follow, mut following) = (*mode.borrow_and_update() == Mode::Sync, false);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             _ = tick.tick() => {}
-            _ = stop.changed() => break,
+            _ = mode.changed() => {
+                let mode = *mode.borrow_and_update();
+                if mode == Mode::Quit {
+                    break;
+                }
+                follow = mode == Mode::Sync;
+            }
+        }
+        let wish = *phone.borrow();
+        if wish.asked != asked {
+            asked = wish.asked;
+            rest = live.layout.phone_state(&wish);
+            follow = false;
+            sent = Value::Null;
         }
         ease(&mut now, of(&screen.borrow(), bulb.zone), 0.25);
         if !live.device.is_connected() {
@@ -277,18 +348,36 @@ pub async fn sync(bulb: Bulb, disco: Discovery, screen: watch::Receiver<ZoneColo
             continue;
         }
         if !connected {
-            // Also after a power cut, when the bulb has forgotten its mode.
-            live.start().await?;
+            // Also after a power cut, when the bulb has forgotten its mode. Until told otherwise, leave it alone.
             connected = true;
+            following = false;
+            if sent != Value::Null {
+                sent = Value::Null;
+            } else if !follow && asked == 0 {
+                sent = rest.clone();
+            }
+        }
+        if follow && !following {
+            live.start().await?;
             sent = Value::Null;
         }
-        let color = live.layout.color(live.music, now);
-        if color != sent {
-            live.device.set_dps(color.clone()).await?;
-            sent = color;
+        if follow != following {
+            following = follow;
+            // While it follows the screen it is on, whatever it was before.
+            let on = follow || live.layout.phone(&rest).on;
+            phone.send_modify(|p| p.on = on);
+        }
+        let next = if follow { live.layout.color(live.music, now) } else { rest.clone() };
+        if next != sent {
+            live.device.set_dps(next.clone()).await?;
+            sent = next;
         }
     }
-    live.restore().await
+    if following {
+        live.put(rest).await?;
+    }
+    live.device.close().await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -310,6 +399,18 @@ mod tests {
         assert_eq!(Layout::New.color(false, [0., 0., 1.]), json!({"24": "00f003e803e8"}));
         assert_eq!(Layout::New.color(false, [0., 0., 0.]), json!({"24": "00000000000a"}));
         assert_eq!(Layout::Old.color(true, [1., 0., 0.]), json!({"5": "ff00000000ffff"}));
+    }
+
+    #[test]
+    fn home_app_values() {
+        let p = Phone { on: true, hue: 240.0, saturation: 100.0, brightness: 50, asked: 1 };
+        let state = Layout::New.phone_state(&p);
+        assert_eq!(state, json!({"20": true, "21": "colour", "24": "00f003e801f4"}));
+        assert_eq!(Layout::New.phone(&state), Phone { asked: 0, ..p });
+        assert_eq!(Layout::Old.phone(&Layout::Old.phone_state(&p)).brightness, 50);
+        assert_eq!(Layout::New.phone_state(&Phone { on: false, ..p }), json!({"20": false}));
+        let white = json!({"20": true, "21": "white", "22": 500, "24": "00f003e803e8"});
+        assert_eq!(Layout::New.phone(&white), Phone { on: true, brightness: 50, ..Default::default() });
     }
 
     #[test]
