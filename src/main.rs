@@ -102,6 +102,10 @@ async fn setup_tuya(store: &mut Store) -> Result<()> {
         return Ok(());
     }
     let devices = tuya::login(&code)?;
+    println!("Smart Life has {} devices on this account.", devices.len());
+    if devices.is_empty() {
+        bail!("Add the bulbs to the Smart Life app first (not only the Energizer app), then run setup again");
+    }
     let disco = Discovery::new()?;
     let mut bulbs = Vec::new();
     for d in devices {
@@ -136,7 +140,7 @@ async fn setup_tuya(store: &mut Store) -> Result<()> {
         }
     }
     if bulbs.is_empty() {
-        bail!("No Energizer bulbs were chosen");
+        bail!("No Energizer bulbs were chosen. The lines above say why for each device");
     }
     println!("\nEnergizer is ready with {} bulbs.", bulbs.len());
     store.bulbs = bulbs;
@@ -212,6 +216,7 @@ async fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("scan") => scan().await,
         Some("setup") => setup().await.map(drop),
+        Some("setup-energizer") => setup_tuya(&mut Store::load()?).await,
         None => {
             let mut store = Store::load()?;
             if store.hue.is_none() && store.bulbs.is_empty() {
@@ -219,6 +224,6 @@ async fn main() -> Result<()> {
             }
             run(store).await
         }
-        _ => bail!("Use: pc-light-sync [scan | setup]. With no word it syncs, after setup the first time."),
+        _ => bail!("Use: pc-light-sync [scan | setup | setup-energizer]. With no word it syncs, after setup the first time."),
     }
 }

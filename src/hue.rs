@@ -234,6 +234,8 @@ impl Bridge {
             .as_bytes()
             .to_vec();
         let key = from_hex(&self.hue.client_key)?;
+        // Two libraries bring different crypto backends, so rustls needs one picked. It errors if already picked.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect((self.ip.as_str(), 2100)).await?;
         let config = Config {
@@ -319,6 +321,29 @@ mod tests {
         assert_eq!(&p[..11], b"HueStream\x02\x00");
         assert_eq!(p[52..59], [0, 255, 255, 0, 0, 0, 0]);
         assert_eq!(p[59..], [2, 0, 0, 127, 255, 255, 255]);
+    }
+
+    /// Needs a finished Hue setup, and moves the real lights for 8 seconds:
+    /// cargo test real_hue -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn real_hue() {
+        let bridge = Bridge::open(crate::Store::load().unwrap().hue.unwrap()).unwrap();
+        let (stop, mut stopped) = watch::channel(false);
+        let before: Vec<_> = bridge.hue.lights.iter().map(|id| (id.clone(), bridge.state(id).unwrap())).collect();
+        let screen = crate::screen::watch();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            stop.send_replace(true);
+        });
+        let result = bridge.stream(&screen, &mut stopped).await;
+        let early = !*stopped.borrow();
+        let _ = bridge.action("stop");
+        for (id, state) in before {
+            bridge.set(&id, state).unwrap();
+        }
+        result.unwrap();
+        assert!(!early, "the stream ended early");
     }
 
     #[test]

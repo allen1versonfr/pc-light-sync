@@ -34,6 +34,7 @@ After that it just syncs. Ctrl+C stops it and puts the lights back how they were
 | --- | --- |
 | `pc-light-sync` | sync (sets up first if needed) |
 | `pc-light-sync setup` | set up again, for new bulbs, a moved bulb or a changed key |
+| `pc-light-sync setup-energizer` | set up only the Energizer bulbs, keeping Hue as it is |
 | `pc-light-sync scan` | list the Hue Bridge and Tuya devices on this network; changes nothing |
 
 ## Good to know

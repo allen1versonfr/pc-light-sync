@@ -1,6 +1,6 @@
 [package]
 name = "pc-light-sync"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Makes room lights follow the PC screen: Philips Hue (fast) and Tuya bulbs (slow)"
 
@@ -14,6 +14,7 @@ keyring = { version = "3", features = ["windows-native"] }
 md-5 = "0.10"
 qrcode = { version = "0.15", default-features = false }
 rustuya-tokio = "0.4.7"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
