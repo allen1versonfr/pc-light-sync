@@ -3,6 +3,7 @@ use crate::{
     Mode,
     color::{Tone, Tones, Zone},
     settings::Settings,
+    sound::{self, Sound},
     setup::Setup,
 };
 use std::{
@@ -46,6 +47,7 @@ pub struct Shared {
     pub settings: watch::Sender<Settings>,
     pub mode: watch::Sender<Mode>,
     pub screen: watch::Receiver<Tones>,
+    pub sound: watch::Receiver<Sound>,
     bulbs: Mutex<Vec<Bulb>>,
     pub setup: Mutex<Setup>,
     pub pairing: Mutex<Pairing>,
@@ -70,6 +72,7 @@ impl Shared {
         let mode = watch::Sender::new(Mode::Sync);
         Arc::new(Self {
             screen: crate::screen::watch(settings.subscribe(), mode.subscribe()),
+            sound: sound::watch(settings.subscribe(), mode.subscribe()),
             settings,
             mode,
             bulbs: Mutex::default(),
@@ -102,7 +105,7 @@ impl Shared {
         }
     }
 
-    /// The colour a bulb should have now, with the settings and any flashing applied.
+    /// The colour the picture gives a bulb now, with the settings and any flashing applied.
     pub fn target(&self, id: &str, zone: Zone) -> Tone {
         let settings = self.settings.borrow();
         let bulb = settings.bulb(id);
@@ -110,6 +113,16 @@ impl Shared {
             return PINK;
         }
         self.screen.borrow()[bulb.zone.unwrap_or(zone) as usize].adjusted(&settings, bulb.brightness)
+    }
+
+    /// Adds the sound to a colour from `target`, after easing, so beats stay sharp.
+    pub fn with_sound(&self, tone: Tone, id: &str, zone: Zone, fast: bool) -> Tone {
+        if self.flashing(id) {
+            return tone;
+        }
+        let settings = self.settings.borrow();
+        let bulb = settings.bulb(id);
+        sound::mix(tone, &self.sound.borrow(), bulb.zone.unwrap_or(zone), fast, &settings, bulb.brightness)
     }
 
     /// Turns a bulb pink for a moment, to see which one it is.

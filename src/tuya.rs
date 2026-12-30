@@ -424,7 +424,7 @@ pub async fn sync(bulb: Bulb, disco: Discovery, shared: &Shared, phone: watch::S
             } else if !follow && seen.asked == 0 {
                 sent = rest.clone();
             }
-            status("Not following");
+            status("Not syncing");
         }
         if live.music != music() {
             live.music = music();
@@ -436,7 +436,7 @@ pub async fn sync(bulb: Bulb, disco: Discovery, shared: &Shared, phone: watch::S
         }
         if follow != following {
             following = follow;
-            status(if follow { "Following the screen" } else { "Not following" });
+            status(if follow { "Syncing" } else { "Not syncing" });
             if !follow {
                 shared.update_bulb(&bulb.id, |b| b.shown = None);
             }
@@ -454,10 +454,11 @@ pub async fn sync(bulb: Bulb, disco: Discovery, shared: &Shared, phone: watch::S
             }
             change
         });
+        let shown = shared.with_sound(now, &bulb.id, bulb.zone, false);
         if follow {
-            shared.update_bulb(&bulb.id, |b| b.shown = Some(now));
+            shared.update_bulb(&bulb.id, |b| b.shown = Some(shown));
         }
-        let next = if follow { live.layout.color(live.music, now) } else { rest.clone() };
+        let next = if follow { live.layout.color(live.music, shown) } else { rest.clone() };
         if next != sent {
             live.device.set_dps(next.clone()).await?;
             sent = next;

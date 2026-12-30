@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::sync::watch;
 
+/// What the lights react to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum React {
+    Picture,
+    Both,
+    Sound,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Speed {
     Calm,
@@ -57,10 +65,16 @@ pub struct Settings {
     /// Colour strength, 0 to 2. 1 is as on the screen.
     pub color: f32,
     pub speed: Speed,
+    pub react: React,
+    /// How much sound changes the brightness when both are used, 0 to 1.
+    pub sound: f32,
+    pub pause_on_lock: bool,
     pub look_for_updates: bool,
     pub show_room: bool,
     /// Width and depth in feet.
     pub room: [f32; 2],
+    /// How the drawing is turned, in quarter turns clockwise.
+    pub turn: u8,
     /// Where screens were dragged to, by name.
     pub screens: BTreeMap<String, Place>,
     pub bulbs: BTreeMap<String, BulbSettings>,
@@ -74,9 +88,13 @@ impl Default for Settings {
             lift: 0.6,
             color: 1.0,
             speed: Speed::Normal,
+            react: React::Picture,
+            sound: 0.6,
+            pause_on_lock: true,
             look_for_updates: true,
             show_room: true,
             room: [11.0, 12.0],
+            turn: 0,
             screens: BTreeMap::new(),
             bulbs: BTreeMap::new(),
         }

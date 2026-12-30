@@ -3,10 +3,10 @@ use crate::{
     Mode,
     color::{Tone, ZONES, Zone},
     homekit, screen, set_mode,
-    settings::{Place, Settings, Speed},
+    settings::{Place, React, Settings, Speed},
     setup::{self, Setup},
     shared::{Bulb, Shared, lock},
-    update,
+    update, windows_session,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle,
@@ -34,7 +34,7 @@ const QUIET: Color32 = Color32::from_rgb(176, 168, 158);
 const AMBER: Color32 = Color32::from_rgb(242, 184, 75);
 
 const PANEL_WIDTH: f32 = 380.0;
-const HEIGHT: f32 = 760.0;
+const HEIGHT: f32 = 840.0;
 
 /// What the icon by the clock, or a second start of the app, asked for.
 static ASKED: AtomicU8 = AtomicU8::new(0);
@@ -67,6 +67,10 @@ pub struct Window {
     qr: Option<(String, TextureHandle)>,
     paired: bool,
     log: String,
+    /// Whether Windows starts the app.
+    starts: bool,
+    /// Hide again right away, because Windows started the app. The window library shows it after the first picture.
+    hide: bool,
     quitting: Option<Instant>,
     _tray: Option<TrayIcon>,
 }
@@ -193,7 +197,7 @@ fn zone_name(zone: Zone) -> &'static str {
 }
 
 impl Window {
-    pub fn new(cc: &eframe::CreationContext, shared: Arc<Shared>, folder: PathBuf) -> Self {
+    pub fn new(cc: &eframe::CreationContext, shared: Arc<Shared>, folder: PathBuf, hidden: bool) -> Self {
         style(&cc.egui_ctx);
         let tray = tray(&cc.egui_ctx).inspect_err(|e| crate::note!("No icon by the clock: {e:#}")).ok();
         Self {
@@ -208,6 +212,9 @@ impl Window {
             qr: None,
             paired: false,
             log: String::new(),
+            starts: windows_session::starts_with_windows(),
+            // Without the icon there would be no way to the window.
+            hide: hidden && tray.is_some(),
             quitting: None,
             _tray: tray,
         }
@@ -256,10 +263,10 @@ impl Window {
         let now = self.shared.settings.borrow().clone();
         let mut s = now.clone();
 
-        let (text, fill, ink) = if syncing { ("Lights follow the screen", AMBER, ROOM) } else { ("Lights are left alone", RAISED, TEXT) };
+        let (text, fill, ink) = if syncing { ("Lights are syncing", AMBER, ROOM) } else { ("Lights are left alone", RAISED, TEXT) };
         let switch = egui::Button::selectable(false, RichText::new(text).size(18.0).color(ink)).fill(fill).min_size(vec2(ui.available_width(), 52.0));
         let switch = ui.add(switch).on_hover_text(if syncing { "Click to stop. The lights go back to how they were." } else { "Click to start." });
-        switch.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, syncing, "Lights follow the screen"));
+        switch.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, syncing, "Lights are syncing"));
         if switch.clicked() {
             set_mode(&self.shared.mode, if syncing { Mode::Idle } else { Mode::Sync });
         }
@@ -287,6 +294,17 @@ impl Window {
             ui.label(small(format!("{} isn't connected, so all screens are used.", s.screen)));
         }
 
+        heading(ui, "Reacts to");
+        ui.horizontal(|ui| {
+            for (react, name, why) in [
+                (React::Picture, "Picture", "Only what is on the screen."),
+                (React::Both, "Picture and sound", "Colours from the screen. Bass makes the lights jump. For games and films."),
+                (React::Sound, "Sound", "Only what you hear, in slowly changing colours. For music."),
+            ] {
+                ui.selectable_value(&mut s.react, react, name).on_hover_text(why);
+            }
+        });
+
         heading(ui, "Light");
         egui::Grid::new("light").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
             ui.label("Brightness");
@@ -298,6 +316,11 @@ impl Window {
             explained(ui, "Colour", "100% is the colour on the screen. Lower is paler, higher is stronger.");
             percent(ui, "Colour", &mut s.color, 200.0);
             ui.end_row();
+            if s.react == React::Both {
+                explained(ui, "Sound", "How much the bass changes the brightness. Energizer bulbs only follow it slowly.");
+                percent(ui, "Sound", &mut s.sound, 100.0);
+                ui.end_row();
+            }
             explained(ui, "Speed", "How quickly the lights change. Energizer bulbs are always slower than Hue.");
             ui.horizontal(|ui| {
                 for (speed, name) in [(Speed::Calm, "Calm"), (Speed::Normal, "Normal"), (Speed::Fast, "Fast")] {
@@ -322,7 +345,7 @@ impl Window {
         ui.add_space(14.0);
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            for (page, name) in [(Page::Lights, "Set up bulbs"), (Page::Home, "Apple Home"), (Page::About, "Updates and log")] {
+            for (page, name) in [(Page::Lights, "Set up bulbs"), (Page::Home, "Apple Home"), (Page::About, "More settings")] {
                 if ui.button(name).clicked() {
                     self.page = page;
                     self.log.clear();
@@ -338,7 +361,7 @@ impl Window {
             }
         });
         if let Some(newer) = lock(&self.shared.updates).newer.clone() {
-            ui.label(format!("Version {newer} is out. Install it under Updates and log."));
+            ui.label(format!("Version {newer} is out. Install it under More settings."));
         }
         ui.label(small("Closing this window keeps the lights running. The app stays by the clock."));
         if s != now {
@@ -499,9 +522,28 @@ impl Window {
     }
 
     fn about_page(&mut self, ui: &mut Ui) {
-        if self.back(ui, "Updates and log") {
+        if self.back(ui, "More settings") {
             return;
         }
+        let mut starts = self.starts;
+        if ui.checkbox(&mut starts, "Start with Windows").on_hover_text("Starts by the clock when you sign in, without opening this window.").changed() {
+            match windows_session::start_with_windows(starts) {
+                Ok(()) => self.starts = starts,
+                Err(e) => {
+                    crate::note!("Start with Windows couldn't be changed: {e:#}");
+                    lock(&self.shared.updates).message = format!("Start with Windows couldn't be changed: {e:#}.");
+                }
+            }
+        }
+        let mut pause = self.shared.settings.borrow().pause_on_lock;
+        if ui
+            .checkbox(&mut pause, "Put the lights back while the PC is locked")
+            .on_hover_text("They follow again when you unlock. Turn this off if you lock the PC while music plays.")
+            .changed()
+        {
+            self.change(|s| s.pause_on_lock = pause);
+        }
+        heading(ui, "Updates");
         let updates = lock(&self.shared.updates).clone();
         ui.label(format!("This is version {}.", env!("CARGO_PKG_VERSION")));
         if !updates.message.is_empty() {
@@ -539,7 +581,7 @@ impl Window {
         if self.log.is_empty() {
             self.log = crate::log::newest(&path, 60).unwrap_or_else(|e| format!("The log can't be read: {e}"));
         }
-        egui::ScrollArea::vertical().id_salt("log").max_height(330.0).stick_to_bottom(true).show(ui, |ui| ui.label(small(&self.log)));
+        egui::ScrollArea::vertical().id_salt("log").max_height(260.0).stick_to_bottom(true).show(ui, |ui| ui.label(small(&self.log)));
     }
 
     /// The room from above, with the screens and bulbs in their live colours. Both can be dragged to where they really are.
@@ -547,41 +589,49 @@ impl Window {
         self.room_controls(ui);
         let settings = self.shared.settings.borrow().clone();
         let area = ui.available_rect_before_wrap().shrink2(vec2(28.0, 20.0));
-        let [wide, deep] = settings.room;
+        let view = View { turn: settings.turn % 4 };
+        let [wide, deep] = view.size(settings.room);
         let foot = (area.width() / wide).min(area.height() / deep);
         let room = Rect::from_center_size(area.center(), vec2(wide, deep) * foot);
-        let at = |[x, y]: Place| room.min + vec2(x, y) * room.size();
+        let at = |place: Place| room.min + view.turned(place) * room.size();
         let bulbs = self.shared.bulbs();
         let tones = *self.shared.screen.borrow();
         let p = ui.painter().clone();
         p.rect_stroke(room, 2, Stroke::new(3.0, LINE), StrokeKind::Outside);
-        // The window, on the right.
-        p.line_segment([at([1.0, 0.36]), at([1.0, 0.72])], Stroke::new(3.0, ROOM));
-        for x in [-3.0, 3.0] {
-            p.line_segment([at([1.0, 0.36]) + vec2(x, 0.0), at([1.0, 0.72]) + vec2(x, 0.0)], Stroke::new(1.5, LINE));
+        // The window, on the right wall.
+        let (from, to) = (at([1.0, 0.36]), at([1.0, 0.72]));
+        let across = if (to - from).x.abs() > 1.0 { vec2(0.0, 3.0) } else { vec2(3.0, 0.0) };
+        p.line_segment([from, to], Stroke::new(3.0, ROOM));
+        for side in [across, -across] {
+            p.line_segment([from + side, to + side], Stroke::new(1.5, LINE));
         }
         let label = |pos: Pos2, align: Align2, text: &str| p.text(pos, align, text, FontId::proportional(13.0), QUIET);
-        label(at([1.0, 0.54]) + vec2(-10.0, 0.0), Align2::RIGHT_CENTER, "Window");
+        let into = (at([0.5, 0.54]) - at([1.0, 0.54])).normalized();
+        label(at([1.0, 0.54]) + into * if across.x > 0.0 { 34.0 } else { 14.0 }, Align2::CENTER_CENTER, "Window");
 
         // shortcut: every screen is drawn 2 feet wide, about a 27 inch one. Read the real size if someone's look wrong.
-        let size = vec2(2.0, 1.125) * foot.max(36.0);
+        // As a part of the room, like every place, so it turns with it.
+        let size = vec2(2.0, 1.125) * (foot.max(36.0) / foot) / Vec2::from(settings.room);
+        let around = |[x, y]: Place| Rect::from_center_size(pos2(x, y), size);
+        let drawn = |r: Rect| Rect::from_two_pos(at(r.min.into()), at(r.max.into()));
         let names: Vec<_> = self.screens.iter().map(|d| d.name.as_str()).collect();
         let places: Vec<_> = names.iter().enumerate().map(|(i, name)| settings.screen_place(name, i, names.len())).collect();
         let all = !names.contains(&settings.screen.as_str());
         let used: Vec<_> = settings.left_to_right(&names).into_iter().filter(|i| all || names[*i] == settings.screen).collect();
-        let standing = places.iter().fold(Rect::NOTHING, |r, place| r.union(Rect::from_center_size(at(*place), size)));
+        let standing = places.iter().fold(Rect::NOTHING, |r, place| r.union(around(*place)));
         if !places.is_empty() {
-            let you = pos2(standing.center().x, standing.bottom() + 56.0);
+            let you = at([standing.center().x, standing.bottom()]) + (at([0.0, 1.0]) - at([0.0, 0.0])).normalized() * 56.0;
             p.circle_stroke(you, 15.0, Stroke::new(1.5, LINE));
             label(you + vec2(0.0, 27.0), Align2::CENTER_CENTER, "You");
         }
         let mut moved = None;
         for (i, name) in names.iter().enumerate() {
-            let one = Rect::from_center_size(at(places[i]), size);
+            let whole = around(places[i]);
+            let one = drawn(whole);
             p.rect_filled(one, 2, ROOM);
             let part = |x0: f32, y0: f32, x1: f32, y1: f32, zone: Zone| {
-                let part = Rect::from_min_max(one.min + vec2(x0, y0) * one.size(), one.min + vec2(x1, y1) * one.size());
-                p.rect_filled(part, 0, paint(tones[zone as usize]));
+                let part = Rect::from_min_max(whole.min + vec2(x0, y0) * whole.size(), whole.min + vec2(x1, y1) * whole.size());
+                p.rect_filled(drawn(part), 0, paint(tones[zone as usize]));
             };
             if used.first() == Some(&i) {
                 part(0.0, 0.0, 0.28, 1.0, Zone::Left);
@@ -599,7 +649,7 @@ impl Window {
             let lit = spot.has_focus() || spot.hovered() || spot.dragged();
             p.rect_stroke(one, 2, if lit { Stroke::new(2.0, AMBER) } else { Stroke::new(1.5, LINE) }, StrokeKind::Outside);
             label(one.center_bottom() + vec2(0.0, 11.0), Align2::CENTER_CENTER, name);
-            if let Some(place) = drag(ui, &spot, places[i], room) {
+            if let Some(place) = drag(ui, &spot, places[i], room, view) {
                 moved = Some((name.to_string(), place));
             }
             spot.on_hover_cursor(egui::CursorIcon::Grab)
@@ -619,8 +669,8 @@ impl Window {
             Zone::Left => [0.06, 0.94],
         };
         // Only the screens in use decide what is left and right of them.
-        let span = used.iter().fold(Rect::NOTHING, |r, i| r.union(Rect::from_center_size(at(places[*i]), size)));
-        let side = |[x, _]: Place| (at([x, 0.0]).x > span.right()) as i8 - (at([x, 0.0]).x < span.left()) as i8;
+        let span = used.iter().fold(Rect::NOTHING, |r, i| r.union(around(places[*i])));
+        let side = |[x, _]: Place| (x > span.right()) as i8 - (x < span.left()) as i8;
         let mut taken = [0.0f32; 5];
         for bulb in &bulbs {
             let mine = settings.bulb(&bulb.id);
@@ -651,7 +701,7 @@ impl Window {
             } else if spot.drag_stopped() {
                 self.held = None;
             }
-            if let Some(new) = drag(ui, &spot, place, room) {
+            if let Some(new) = drag(ui, &spot, place, room, view) {
                 // Compared with the start of the drag, so passing over the middle on the way doesn't count.
                 let (from, before) = self.held.filter(|_| spot.dragged()).unwrap_or((zone, side(place)));
                 let zone = follow_after_move(from, before, side(new));
@@ -681,6 +731,9 @@ impl Window {
                     ui.add(egui::DragValue::new(value).range(5.0..=40.0).speed(0.05).max_decimals(1).suffix(" ft")).labelled_by(label.id);
                 }
                 ui.label(small(format!("{:.0} sq ft", new[0] * new[1])));
+                if ui.button("Rotate").on_hover_text("Turns the drawing a quarter, to see the room from another side. The lights don't change.").clicked() {
+                    self.change(|s| s.turn = (s.turn + 1) % 4);
+                }
                 if ui.button("Reset places").on_hover_text("Puts the screens and bulbs back where they were drawn at first. What each bulb follows stays.").clicked() {
                     self.change(|s| {
                         s.screens.clear();
@@ -696,8 +749,29 @@ impl Window {
     }
 }
 
+/// The room as it is drawn: turned clockwise by quarters.
+#[derive(Clone, Copy)]
+struct View {
+    turn: u8,
+}
+
+impl View {
+    fn size(self, [wide, deep]: [f32; 2]) -> [f32; 2] {
+        if self.turn % 2 == 0 { [wide, deep] } else { [deep, wide] }
+    }
+
+    fn turned(self, [x, y]: Place) -> Vec2 {
+        (0..self.turn).fold(vec2(x, y), |v, _| vec2(1.0 - v.y, v.x))
+    }
+
+    /// A movement in the drawing, as a movement in the room.
+    fn back(self, by: Vec2) -> Vec2 {
+        (0..self.turn).fold(by, |v, _| vec2(v.y, -v.x))
+    }
+}
+
 /// The new place of something moved with the mouse, or with the arrow keys while it has the focus.
-fn drag(ui: &Ui, spot: &egui::Response, [x, y]: Place, room: Rect) -> Option<Place> {
+fn drag(ui: &Ui, spot: &egui::Response, [x, y]: Place, room: Rect, view: View) -> Option<Place> {
     let mut by = spot.drag_delta() / room.size();
     if spot.has_focus() {
         let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
@@ -708,6 +782,7 @@ fn drag(ui: &Ui, spot: &egui::Response, [x, y]: Place, room: Rect) -> Option<Pla
             }
         });
     }
+    let by = view.back(by);
     (by != Vec2::ZERO).then(|| [(x + by.x).clamp(0.02, 0.98), (y + by.y).clamp(0.02, 0.98)])
 }
 
@@ -754,6 +829,9 @@ impl eframe::App for Window {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        if std::mem::take(&mut self.hide) {
+            ui.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         let focused = ui.input(|i| i.focused);
         if focused && !self.focused {
             self.screens = screen::list();
@@ -799,6 +877,16 @@ mod tests {
         assert_eq!(follow_after_move(Zone::Left, 0, 1), Zone::RightMiddle);
     }
 
+    #[test]
+    fn turning_the_room() {
+        assert_eq!(View { turn: 1 }.turned([0.0, 0.0]), vec2(1.0, 0.0));
+        for turn in 0..4 {
+            let view = View { turn };
+            let moved = view.turned([0.5, 0.7]) - view.turned([0.2, 0.3]);
+            assert!((view.back(moved) - vec2(0.3, 0.4)).length() < 1e-5, "{turn}");
+        }
+    }
+
     /// Moves things in the real drawing with a pretend mouse and keyboard.
     #[tokio::test]
     async fn dragging_in_the_room() {
@@ -819,6 +907,8 @@ mod tests {
             qr: None,
             paired: false,
             log: String::new(),
+            starts: windows_session::starts_with_windows(),
+            hide: false,
             quitting: None,
             _tray: None,
         };
@@ -841,7 +931,7 @@ mod tests {
         frame(vec![]);
         let spots = frame(vec![]);
         let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        let mut pull = |from: Pos2, stops: &[Vec2]| {
+        let pull = |frame: &mut dyn FnMut(Vec<egui::Event>) -> Vec<Option<Pos2>>, from: Pos2, stops: &[Vec2]| {
             frame(vec![egui::Event::PointerMoved(from)]);
             frame(vec![button(from, true)]);
             for by in stops {
@@ -855,13 +945,21 @@ mod tests {
         let [a, left, right] = [spots[0].unwrap(), spots[1].unwrap(), spots[2].unwrap()];
 
         // Over the middle and back again: it keeps its part of the right edge.
-        pull(right, &[vec2(-200.0, 40.0), vec2(0.0, 60.0)]);
+        pull(&mut frame, right, &[vec2(-200.0, 40.0), vec2(0.0, 60.0)]);
         let mine = shared.settings.borrow().bulb("right");
         assert_eq!(mine.zone, Some(Zone::RightTop));
         assert!(mine.place.is_some_and(|[x, y]| (x - 0.94).abs() < 0.02 && y > 0.15), "{mine:?}");
-        pull(left, &[vec2(250.0, -40.0)]);
+        pull(&mut frame, left, &[vec2(250.0, -40.0)]);
         assert_eq!(shared.settings.borrow().bulb("left").zone, Some(Zone::Middle));
-        pull(a, &[vec2(220.0, 0.0)]);
+        pull(&mut frame, a, &[vec2(220.0, 0.0)]);
+        let settings = shared.settings.borrow().clone();
+        assert_eq!(settings.left_to_right(&["A", "B"]), [1, 0], "{:?}", settings.screens);
+
+        // With the room turned once, down in the drawing is right in the room.
+        shared.settings.send_modify(|s| (s.turn, s.screens) = (1, Default::default()));
+        frame(vec![]);
+        let a = frame(vec![])[0].unwrap();
+        pull(&mut frame, a, &[vec2(0.0, 220.0)]);
         let settings = shared.settings.borrow().clone();
         assert_eq!(settings.left_to_right(&["A", "B"]), [1, 0], "{:?}", settings.screens);
     }

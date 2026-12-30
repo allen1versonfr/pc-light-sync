@@ -9,9 +9,11 @@ mod screen;
 mod settings;
 mod setup;
 mod shared;
+mod sound;
 mod tuya;
 mod ui;
 mod update;
+mod windows_session;
 
 use anyhow::{Context, Result, bail};
 use rustuya_tokio::Discovery;
@@ -154,14 +156,14 @@ async fn pretend(shared: &Arc<Shared>) -> Result<()> {
     use shared::Bulb;
     let bulbs = color::ZONES.map(|(zone, _)| {
         let energizer = matches!(zone, color::Zone::Middle | color::Zone::Left);
-        Bulb { id: format!("{zone:?}"), name: format!("Pretend {zone:?}"), energizer, zone, shown: None, status: "Not following".into() }
+        Bulb { id: format!("{zone:?}"), name: format!("Pretend {zone:?}"), energizer, zone, shown: None, status: "Not syncing".into() }
     });
     bulbs.iter().for_each(|b| shared.add_bulb(b.clone()));
     // The example from Apple's own kit.
     *lock(&shared.pairing) = shared::Pairing { qr: "X-HM://0071WK4SM7OSX".into(), code: "518-08-582".into(), problem: String::new() };
     while *shared.mode.borrow() != Mode::Quit {
         for b in &bulbs {
-            let shown = (*shared.mode.borrow() == Mode::Sync).then(|| shared.target(&b.id, b.zone));
+            let shown = (*shared.mode.borrow() == Mode::Sync).then(|| shared.with_sound(shared.target(&b.id, b.zone), &b.id, b.zone, true));
             shared.update_bulb(&b.id, |b| b.shown = shown);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -169,7 +171,7 @@ async fn pretend(shared: &Arc<Shared>) -> Result<()> {
     Ok(())
 }
 
-fn window() -> Result<()> {
+fn window(hidden: bool) -> Result<()> {
     let first = unsafe {
         let event = CreateEventW(None, false, false, w!("Local\\pc-light-sync-show"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -181,13 +183,20 @@ fn window() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let shared = Shared::new(settings::load(), runtime.handle().clone());
     runtime.spawn(settings::keep(shared.settings.subscribe()));
+    runtime.spawn(windows_session::watch_lock(shared.clone()));
     update::watch(&shared);
+    // The app may have been moved to another folder since.
+    #[cfg(not(debug_assertions))]
+    if windows_session::starts_with_windows() {
+        let _ = windows_session::start_with_windows(true);
+    }
 
     let (pixels, side) = ui::icon();
     let size = ui::size(shared.settings.borrow().show_room);
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(size)
         .with_min_inner_size([380.0, 420.0])
+        .with_active(!hidden)
         .with_icon(eframe::egui::IconData { rgba: pixels, width: side, height: side });
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     let app = shared.clone();
@@ -211,7 +220,7 @@ fn window() -> Result<()> {
                 shared.finished.store(true, Ordering::Relaxed);
                 ctx.request_repaint();
             });
-            Ok(Box::new(ui::Window::new(cc, app, folder()?)))
+            Ok(Box::new(ui::Window::new(cc, app, folder()?, hidden)))
         }),
     );
     if let Err(e) = done {
@@ -229,7 +238,7 @@ fn window() -> Result<()> {
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1);
-    if command.is_some() {
+    if command.as_deref().is_some_and(|c| c != "hidden") {
         // Fails when there is no console, and then nobody is reading either.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -253,7 +262,9 @@ fn main() -> ExitCode {
 
 fn start(command: Option<&str>) -> Result<()> {
     match command {
-        None => window(),
+        None => window(false),
+        // How Windows starts it at sign-in.
+        Some("hidden") => window(true),
         Some("update") => update::install().map(|text| note!("{text}")),
         Some("undo-update") => update::undo().map(|text| note!("{text}")),
         Some("log") => {

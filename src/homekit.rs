@@ -186,7 +186,13 @@ pub async fn serve(folder: &Path, bulbs: Vec<PhoneBulb>, shared: &Arc<Shared>) -
             }
         }
     };
-    config.host = local_ip()?;
+    // Right after signing in, Windows may not be on the network yet.
+    config.host = loop {
+        match local_ip() {
+            Ok(ip) => break ip,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+        }
+    };
     if cfg!(test) {
         // The real app may be running.
         config.port = 32111;

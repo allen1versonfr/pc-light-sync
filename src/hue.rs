@@ -278,7 +278,7 @@ impl Bridge {
         let conn = self.connect().await?;
         crate::note!("Hue: syncing {} bulbs.", bulbs.len());
         for (_, b) in bulbs {
-            shared.update_bulb(&b.id, |b| b.status = "Following the screen".into());
+            shared.update_bulb(&b.id, |b| b.status = "Syncing".into());
         }
         let mut now = vec![Tone::default(); bulbs.len()];
         let mut tick = tokio::time::interval(Duration::from_millis(40));
@@ -291,8 +291,9 @@ impl Bridge {
             let mut colors = Vec::with_capacity(bulbs.len());
             for (now, (channel, bulb)) in now.iter_mut().zip(bulbs) {
                 now.ease(shared.target(&bulb.id, bulb.zone), step);
-                shared.update_bulb(&bulb.id, |b| b.shown = Some(*now));
-                colors.push((*channel, *now));
+                let shown = shared.with_sound(*now, &bulb.id, bulb.zone, true);
+                shared.update_bulb(&bulb.id, |b| b.shown = Some(shown));
+                colors.push((*channel, shown));
             }
             conn.write(&packet(&self.hue.area, &colors), Some(Duration::from_secs(2))).await?;
         }
@@ -317,7 +318,7 @@ impl Bridge {
         let before: Vec<_> = self.hue.lights.iter().map(|id| Ok((id, self.state(id)?))).collect::<Result<_>>()?;
         while *mode.borrow() == Mode::Sync {
             let result = self.stream(bulbs, shared, mode).await;
-            let status = result.as_ref().err().map_or("Not following".into(), |e| format!("{e:#}"));
+            let status = result.as_ref().err().map_or("Not syncing".into(), |e| format!("{e:#}"));
             for (_, bulb) in bulbs {
                 shared.update_bulb(&bulb.id, |b| (b.shown, b.status) = (None, status.clone()));
             }

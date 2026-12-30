@@ -32,6 +32,7 @@ were.
 | Setting | What it does |
 | --- | --- |
 | Screen | all screens together, or one. Together, the left bulb follows the leftmost screen, the right bulbs the rightmost one, and the middle bulb a mix |
+| Reacts to | the picture, the picture with bass making the lights jump, or only the sound |
 | Brightness | of all bulbs. Each bulb also has its own |
 | Dark scenes | how much dark pictures are lifted; black stays dark |
 | Colour | 100% is as on the screen |
@@ -40,6 +41,9 @@ were.
 In the drawing of the room, set the room's size and drag the screens and bulbs to where they are. The order of the screens
 from left to right decides which one the left and right bulbs follow. A bulb moved to another side of the screens follows
 that side.
+
+More settings has **Start with Windows** and **Put the lights back while the PC is locked**. Sound is only listened to
+while it is used, and never recorded.
 
 There are a few commands for a terminal too: `scan` (lists the Hue Bridge and Tuya devices on this network and changes
 nothing), `update`, `undo-update`, `log` and `version`.
@@ -72,12 +76,12 @@ The HomeKit part is [edgelink-hap](https://crates.io/crates/edgelink-hap), a Rus
 
 ## Not built yet
 
-Sound (Audio and Mix modes), starting with Windows, lights back to normal when the PC locks, HDR colours, and screens turned
+HDR colours, and screens turned
 to portrait.
 
 ## Tests
 
-`cargo test`. These need the real thing: `cargo test NAME -- --ignored --nocapture`, with `real_screens`, `real_hue` or
+`cargo test`. These need the real thing: `cargo test NAME -- --ignored --nocapture`, with `real_screens`, `real_sound`, `real_hue`, `real_energizer` or
 `phone_controls` (plays an iPhone that pairs with the app).
 
 To try the window without touching real bulbs, run a debug build with `PC_LIGHT_SYNC_PRETEND=1`. How it should look is in

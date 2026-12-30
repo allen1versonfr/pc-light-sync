@@ -2,7 +2,7 @@
 use crate::{
     Mode,
     color::{Tones, join, tones},
-    settings::Settings,
+    settings::{React, Settings},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -232,7 +232,7 @@ pub fn watch(settings: watch::Receiver<Settings>, mode: watch::Receiver<Mode>) -
             let retry = (!all).then(|| Instant::now() + Duration::from_secs(3));
             let mut lost = screens.is_empty();
             while !lost && !tx.is_closed() && settings.borrow().screen == chosen && retry.is_none_or(|t| Instant::now() < t) {
-                if *mode.borrow() == Mode::Idle {
+                if *mode.borrow() == Mode::Idle || settings.borrow().react == React::Sound {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }

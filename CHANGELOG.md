@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- Sound. Under Reacts to: Picture, Picture and sound (bass makes the lights jump), or Sound (only what you hear, in slowly
+  changing colours). It adjusts itself to the volume and follows a change of speakers.
+- Start with Windows, under More settings. It starts by the clock without opening the window.
+- The lights are put back while the PC is locked, and sync again when it is unlocked. Can be turned off under More settings.
+- A Rotate button that turns the drawing of the room.
+
+### Changed
+- Updates and log is now called More settings.
+
+### Fixed
+- Apple Home gave up when the app started before the PC was on the network.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added
