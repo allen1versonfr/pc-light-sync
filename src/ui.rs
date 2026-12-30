@@ -798,4 +798,71 @@ mod tests {
         assert_eq!(follow_after_move(Zone::Left, -1, 0), Zone::Middle);
         assert_eq!(follow_after_move(Zone::Left, 0, 1), Zone::RightMiddle);
     }
+
+    /// Moves things in the real drawing with a pretend mouse and keyboard.
+    #[tokio::test]
+    async fn dragging_in_the_room() {
+        let shared = Shared::new(Settings::default(), tokio::runtime::Handle::current());
+        for (id, zone) in [("right", Zone::RightTop), ("left", Zone::Left)] {
+            shared.add_bulb(Bulb { id: id.into(), name: id.into(), energizer: false, zone, shown: None, status: String::new() });
+        }
+        let screen = |name: &str| screen::Screen { name: name.into(), width: 1920, height: 1080 };
+        let mut window = Window {
+            shared: shared.clone(),
+            folder: PathBuf::new(),
+            page: Page::Main,
+            selected: None,
+            screens: vec![screen("A"), screen("B")],
+            focused: true,
+            held: None,
+            user_code: String::new(),
+            qr: None,
+            paired: false,
+            log: String::new(),
+            quitting: None,
+            _tray: None,
+        };
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 760.0))), time: Some(time), events, ..Default::default() };
+            let mut spots = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                window.room(ui);
+                let id = ui.scope_id();
+                spots = [id.with(("screen", &"A")), id.with(&"left".to_string()), id.with(&"right".to_string())]
+                    .map(|id| ui.ctx().read_response(id).map(|r| r.rect.center()))
+                    .to_vec();
+            });
+            output.textures_delta.clear();
+            spots
+        };
+        frame(vec![]);
+        let spots = frame(vec![]);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut pull = |from: Pos2, stops: &[Vec2]| {
+            frame(vec![egui::Event::PointerMoved(from)]);
+            frame(vec![button(from, true)]);
+            for by in stops {
+                for part in 1..=5 {
+                    frame(vec![egui::Event::PointerMoved(from + *by * (part as f32 / 5.0))]);
+                }
+            }
+            frame(vec![button(from + *stops.last().unwrap(), false)]);
+            frame(vec![]);
+        };
+        let [a, left, right] = [spots[0].unwrap(), spots[1].unwrap(), spots[2].unwrap()];
+
+        // Over the middle and back again: it keeps its part of the right edge.
+        pull(right, &[vec2(-200.0, 40.0), vec2(0.0, 60.0)]);
+        let mine = shared.settings.borrow().bulb("right");
+        assert_eq!(mine.zone, Some(Zone::RightTop));
+        assert!(mine.place.is_some_and(|[x, y]| (x - 0.94).abs() < 0.02 && y > 0.15), "{mine:?}");
+        pull(left, &[vec2(250.0, -40.0)]);
+        assert_eq!(shared.settings.borrow().bulb("left").zone, Some(Zone::Middle));
+        pull(a, &[vec2(220.0, 0.0)]);
+        let settings = shared.settings.borrow().clone();
+        assert_eq!(settings.left_to_right(&["A", "B"]), [1, 0], "{:?}", settings.screens);
+    }
 }
