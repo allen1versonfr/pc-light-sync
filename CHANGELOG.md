@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.1] - 2026-12-30
+
+### Fixed
+- An iPhone said "Accessory Not Found" after scanning the code: Windows sent the app's announcements only to the PC itself.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

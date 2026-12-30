@@ -146,6 +146,11 @@ pub async fn serve(folder: &Path, bulbs: Vec<PhoneBulb>, mode: watch::Sender<Mod
         }
     };
     config.host = local_ip()?;
+    if cfg!(test) {
+        // The real app may be running.
+        config.port = 32111;
+        config.name = "Light Test".into();
+    }
     storage.save_config(&config).await?;
     let device = config.device_id.to_string().to_uppercase();
     let setup_id = setup_id(&device);
@@ -213,6 +218,20 @@ mod tests {
         let code = format!("{}-{}-{}", d[..3].concat(), d[3..5].concat(), d[5..].concat());
 
         crate::log::start(&folder.join("log.txt"));
+        // The rest of this test runs on the same PC, so check that other devices would hear the app too.
+        let lan = local_ip().unwrap();
+        let ask = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        let std::net::IpAddr::V4(v4) = lan else { panic!("no IPv4") };
+        ask.bind(&std::net::SocketAddr::new(lan, 0).into()).unwrap();
+        ask.set_multicast_if_v4(&v4).unwrap();
+        ask.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let ask = UdpSocket::from(ask);
+        ask.send_to(b"\0\0\0\0\0\x01\0\0\0\0\0\0\x04_hap\x04_tcp\x05local\0\0\x0c\x80\x01", "224.0.0.251:5353").unwrap();
+        let mut reply = [0; 4096];
+        let heard = std::iter::from_fn(|| ask.recv_from(&mut reply).ok().map(|(n, from)| (reply[..n].to_vec(), from.ip())))
+            .any(|(data, from)| from == lan && data.windows(10).any(|w| w == b"Light Test"));
+        assert!(heard, "other devices can't see the app");
+
         // An iPhone names itself with a UUID, and the library insists on one.
         let hex = |n: usize| uuid::Uuid::new_v4().simple().to_string().repeat(n);
         let identity = serde_json::json!({"id": uuid::Uuid::new_v4().to_string().to_uppercase(), "signing_key_hex": hex(2)});
@@ -220,7 +239,7 @@ mod tests {
         std::fs::write(folder.join("phone.json"), phone_file.to_string()).unwrap();
         let mut phone = HapController::new(JsonFileStore::new(folder.join("phone.json"))).await.unwrap();
         let found = phone.discover(Duration::from_secs(5)).await.unwrap();
-        let ours = found.iter().find(|a| a.name().contains("PC Light Sync")).expect("the app isn't visible on the network");
+        let ours = found.iter().find(|a| a.name().contains("Light Test")).expect("the app isn't visible on the network");
         // About 1 in 80 tries is refused: the library drops leading zeros while checking the code.
         let mut handle = match phone.pair(ours, &code).await {
             Ok(handle) => handle,

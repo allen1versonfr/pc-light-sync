@@ -52,8 +52,12 @@ impl<AF: AddressFamily> FSM<AF> {
         let mut recv_buf = [0u8; 4096];
         let mut buf = tokio::io::ReadBuf::new(&mut recv_buf);
         loop {
+            // PC Light Sync patch: without this, every later packet was read as a copy of the first.
+            buf.clear();
             let addr = match self.socket.poll_recv_from(cx, &mut buf) {
                 Poll::Ready(Ok(addr)) => addr,
+                // PC Light Sync patch: Windows reports an earlier reply nobody wanted; stopping here would end listening.
+                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => continue,
                 Poll::Ready(Err(err)) => return Err(err),
                 Poll::Pending => break,
             };

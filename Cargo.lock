@@ -1922,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "pc-light-sync"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -1940,6 +1940,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2 0.6.7",
  "tokio",
  "ureq",
  "uuid 1.30.0",

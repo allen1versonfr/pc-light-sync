@@ -46,7 +46,13 @@ impl AddressFamily for Inet {
     const DOMAIN: Domain = Domain::IPV4;
 
     fn join_multicast(socket: &Socket, multiaddr: &Self::Addr) -> io::Result<()> {
-        socket.join_multicast_v4(multiaddr, &Ipv4Addr::UNSPECIFIED)
+        // PC Light Sync patch: left to choose, Windows can pick loopback, and then no other device hears us.
+        // Nothing is sent here: connecting only asks which address leads out.
+        let route = UdpSocket::bind("0.0.0.0:0")?;
+        route.connect("192.0.2.1:9")?;
+        let IpAddr::V4(lan) = route.local_addr()?.ip() else { unreachable!("an IPv4 socket has an IPv4 address") };
+        socket.set_multicast_if_v4(&lan)?;
+        socket.join_multicast_v4(multiaddr, &lan)
     }
 }
 

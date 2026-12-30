@@ -27,3 +27,7 @@ Apply `patches/0001-*.patch` to a fork of libmdns (or propose it upstream). The 
 already published as [`edgelink-libmdns`](https://crates.io/crates/edgelink-libmdns) and is a
 path dependency of the vendored `hap-rs`; if upstream merges the fix, switch that dependency
 back to `libmdns` 0.6.3.
+
+## PC Light Sync
+
+`EXTRA_TXT` in `lib.rs`, the network choice in `address_family.rs`, and packet reading in `fsm.rs`. Search for "PC Light Sync patch".
