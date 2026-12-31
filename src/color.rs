@@ -109,8 +109,8 @@ pub type Tones = [Tone; 5];
 /// Colours are counted in groups of 15 degrees, with one more group for greys and white.
 const GROUPS: usize = 24;
 
-/// The main colour of each zone of a small BGRA picture, or of all of it for every zone if `whole`, and how much light the zone gives off. Averaging the colours too
-/// would turn red beside blue into a purple that is nowhere on the screen. `before` is the last result: a colour that is
+/// The main colour of each zone of a small BGRA picture, or of all of it for every zone if `whole`, and how much
+/// light the zone gives off. Averaging the colours too would turn red beside blue into a purple that is nowhere on the screen. `before` is the last result: a colour that is
 /// about as common as the one shown doesn't replace it, or the lights would flicker between the two.
 pub fn tones(bgra: &[u8], width: usize, height: usize, pitch: usize, before: &Tones, whole: bool) -> Tones {
     let main = |[x0, y0, x1, y1]: [f32; 4], shown: Tone| {
@@ -122,10 +122,12 @@ pub fn tones(bgra: &[u8], width: usize, height: usize, pitch: usize, before: &To
                 let p = &bgra[y * pitch + x * 4..][..3];
                 let screen = [p[2], p[1], p[0]].map(|c| c as f32 / 255.0);
                 let light = screen.map(to_light);
-                // By eye, so in screen numbers. Nearly black pixels have no colour worth counting.
+                // By eye, so in screen numbers. Greys count less the darker they are, or grey text and panels would win
+                // over a dark coloured background and give a dim white.
                 let (_, s, v) = hsv(screen);
-                let weight = v * (0.6 + 0.4 * s);
-                let (sum, votes) = &mut groups[group(screen)];
+                let group = group(screen);
+                let weight = if group == GROUPS { v * v * 0.6 } else { v * (0.6 + 0.4 * s) };
+                let (sum, votes) = &mut groups[group];
                 for i in 0..3 {
                     sum[i] += light[i] * weight;
                     all[i] += light[i];
@@ -141,14 +143,23 @@ pub fn tones(bgra: &[u8], width: usize, height: usize, pitch: usize, before: &To
         let best = (0..=GROUPS).max_by(|a, b| votes(*a).total_cmp(&votes(*b))).unwrap_or(GROUPS);
         let main = near(best).iter().fold([0.0; 3], |sum: Rgb, n| std::array::from_fn(|i| sum[i] + groups[*n].0[i]));
         let brightest = all.iter().fold(0.0, |a: f32, &c| a.max(c)) / count.max(1.0);
+        let main = if best == GROUPS { main } else { vivid(main, near(best).iter().map(|n| groups[*n].1).sum()) };
         Tone::new(main, to_screen(brightest))
     };
     if whole { [main([0.0, 0.0, 1.0, 1.0], before[0]); 5] } else { ZONES.map(|(zone, _)| main(zone.area(), before[zone as usize])) }
 }
 
+/// Dark dull colours look coloured on a screen but white on a bulb, which can only show them brighter. So the darker a
+/// colour is, the stronger it is made. `sum` is light added up by `weight`.
+fn vivid(sum: Rgb, weight: f32) -> Rgb {
+    let (h, s, v) = hsv(sum.map(|c| to_screen(c / weight)));
+    let dark = (1.0 - v / 0.4).max(0.0);
+    rgb(h, s.powf(1.0 - 0.7 * dark), 1.0).map(to_light)
+}
+
 fn group(screen: Rgb) -> usize {
     let (h, s, v) = hsv(screen);
-    if s < 0.15 || v < 0.06 { GROUPS } else { (h / 360.0 * GROUPS as f32) as usize % GROUPS }
+    if s < 0.15 || v < 0.03 { GROUPS } else { (h / 360.0 * GROUPS as f32) as usize % GROUPS }
 }
 
 /// Joins screens, given from left to right: the left zone comes from the first, the right ones from the last, and the
@@ -266,6 +277,31 @@ mod tests {
         let look = |whole| tones(&img, 20, 20, 80, &Tones::default(), whole);
         assert!(look(true).iter().all(|t| *t == look(true)[0] && near(t.color, [1., 0., 0.])));
         assert!(near(look(false)[Zone::Left as usize].color, [0., 0., 1.]));
+    }
+
+    /// A dark green app with grey text, like Clip Radar.
+    #[test]
+    fn a_dull_green_app_gives_green_light() {
+        let img: Vec<u8> = (0..400).flat_map(|i| if i % 5 == 0 { [120, 120, 120, 0] } else { [0x11, 0x14, 0x0e, 0] }).collect();
+        let Tone { color: [r, g, b], level } = tones(&img, 20, 20, 80, &Tones::default(), false)[0];
+        assert!(g == 1.0 && r < 0.4 && b < 0.5 && level < 0.4, "{r} {g} {b} {level}");
+        // A bright pale colour stays pale.
+        let sky = tones(&[250, 220, 200, 0].repeat(400), 20, 20, 80, &Tones::default(), false)[0];
+        assert!(near(sky.color, Tone::from_screen([200., 220., 250.].map(|c| c / 255.0)).color), "{sky:?}");
+    }
+
+    /// What bulbs make of 60 x 34 BGRA files: PICTURES="a.bgra b.bgra" cargo test real_pictures -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_pictures() {
+        for file in std::env::var("PICTURES").unwrap().split(' ') {
+            let got = tones(&std::fs::read(file).unwrap(), 60, 34, 240, &Tones::default(), false);
+            println!("{file}");
+            for (tone, (_, name)) in got.iter().zip(ZONES) {
+                let t = tone.adjusted(&Settings::default(), 1.0);
+                println!("  {name}: {:.2?} at {:.0}%", t.color.map(to_screen), t.level * 100.0);
+            }
+        }
     }
 
     #[test]

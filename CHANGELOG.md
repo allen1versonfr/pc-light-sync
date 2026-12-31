@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1] - 2026-12-30
+
+### Fixed
+- Dark dull colours, like the dark green of an app's background, looked white on the bulbs. The darker a colour is on the
+  screen, the stronger it is now made on the bulb.
+- Dark grey text and panels count less, so they don't win over a coloured background.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
