@@ -106,43 +106,68 @@ impl Tone {
 /// One tone per zone, in the order of `ZONES`.
 pub type Tones = [Tone; 5];
 
-/// Averages a small BGRA picture per zone. Vivid pixels count more for the colour, so a colourful scene doesn't turn grey,
-/// but not for the brightness.
-pub fn tones(bgra: &[u8], width: usize, height: usize, pitch: usize) -> Tones {
+/// Colours are counted in groups of 15 degrees, with one more group for greys and white.
+const GROUPS: usize = 24;
+
+/// The main colour of each zone of a small BGRA picture, and how much light the zone gives off. Averaging the colours too
+/// would turn red beside blue into a purple that is nowhere on the screen. `before` is the last result: a colour that is
+/// about as common as the one shown doesn't replace it, or the lights would flicker between the two.
+pub fn tones(bgra: &[u8], width: usize, height: usize, pitch: usize, before: &Tones) -> Tones {
     ZONES.map(|(zone, _)| {
         let [x0, y0, x1, y1] = zone.area();
         let span = |a: f32, b: f32, n: usize| (a * n as f32) as usize..((b * n as f32).ceil() as usize).min(n);
-        let (mut vivid, mut plain, mut count) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
+        let mut groups = [([0.0f32; 3], 0.0f32); GROUPS + 1];
+        let (mut all, mut count) = ([0.0f32; 3], 0.0f32);
         for y in span(y0, y1, height) {
             for x in span(x0, x1, width) {
                 let p = &bgra[y * pitch + x * 4..][..3];
-                let light = [p[2], p[1], p[0]].map(|c| to_light(c as f32 / 255.0));
-                let weight = 0.1 + light.iter().fold(0.0, |a: f32, &c| a.max(c)) - light.iter().fold(1.0, |a: f32, &c| a.min(c));
+                let screen = [p[2], p[1], p[0]].map(|c| c as f32 / 255.0);
+                let light = screen.map(to_light);
+                // By eye, so in screen numbers. Nearly black pixels have no colour worth counting.
+                let (_, s, v) = hsv(screen);
+                let weight = v * (0.6 + 0.4 * s);
+                let (sum, votes) = &mut groups[group(screen)];
                 for i in 0..3 {
-                    vivid[i] += light[i] * weight;
-                    plain[i] += light[i];
+                    sum[i] += light[i] * weight;
+                    all[i] += light[i];
                 }
+                *votes += weight;
                 count += 1.0;
             }
         }
-        let brightest = plain.iter().fold(0.0, |a: f32, &c| a.max(c)) / count.max(1.0);
-        Tone::new(vivid, to_screen(brightest))
+        // A colour on the edge of two groups counts in full, so each group is taken with its neighbours.
+        let near = |g: usize| if g == GROUPS { vec![g] } else { vec![(g + GROUPS - 1) % GROUPS, g, (g + 1) % GROUPS] };
+        let shown = before[zone as usize];
+        let stay = (shown.level > 0.02).then(|| group(shown.color.map(to_screen)));
+        let votes = |g: usize| near(g).iter().map(|n| groups[*n].1).sum::<f32>() * if stay == Some(g) { 1.25 } else { 1.0 };
+        let best = (0..=GROUPS).max_by(|a, b| votes(*a).total_cmp(&votes(*b))).unwrap_or(GROUPS);
+        let main = near(best).iter().fold([0.0; 3], |sum: Rgb, n| std::array::from_fn(|i| sum[i] + groups[*n].0[i]));
+        let brightest = all.iter().fold(0.0, |a: f32, &c| a.max(c)) / count.max(1.0);
+        Tone::new(main, to_screen(brightest))
     })
 }
 
+fn group(screen: Rgb) -> usize {
+    let (h, s, v) = hsv(screen);
+    if s < 0.15 || v < 0.06 { GROUPS } else { (h / 360.0 * GROUPS as f32) as usize % GROUPS }
+}
+
 /// Joins screens, given from left to right: the left zone comes from the first, the right ones from the last, and the
-/// middle is a mix of all.
+/// middle one from the brightest, blending only when they are about as bright.
 pub fn join(screens: &[Tones]) -> Tones {
     let (Some(first), Some(last)) = (screens.first(), screens.last()) else { return Tones::default() };
     let mut out = *last;
     out[Zone::Left as usize] = first[Zone::Left as usize];
-    let mut light = [0.0; 3];
+    let (mut color, mut level, mut weights) = ([0.0; 3], 0.0, 0.0);
     for tone in screens.iter().map(|s| s[Zone::Middle as usize]) {
-        for (l, c) in light.iter_mut().zip(tone.color) {
-            *l += c * to_light(tone.level) / screens.len() as f32;
+        let weight = tone.level.powi(6).max(1e-9);
+        for (sum, c) in color.iter_mut().zip(tone.color) {
+            *sum += c * weight;
         }
+        level += tone.level * weight;
+        weights += weight;
     }
-    out[Zone::Middle as usize] = Tone::new(light, to_screen(light.iter().fold(0.0, |a: f32, &c| a.max(c))));
+    out[Zone::Middle as usize] = Tone::new(color, level / weights);
     out
 }
 
@@ -195,7 +220,7 @@ mod tests {
                 img[y * pitch + x * 4..][..3].copy_from_slice(&bgr);
             }
         }
-        let got = tones(&img, w, h, pitch);
+        let got = tones(&img, w, h, pitch, &Tones::default());
         let expect = [[0., 0., 1.], [1., 1., 1.], [0., 0., 0.], [0., 1., 0.], [1., 0., 0.]];
         for ((zone, _), want) in ZONES.iter().zip(expect) {
             let shown = got[*zone as usize].on_screen();
@@ -207,11 +232,32 @@ mod tests {
     fn mixes_light_and_not_screen_numbers() {
         // Half white, half black gives off half the light, which a screen writes as 188 of 255.
         let img: Vec<u8> = (0..100).flat_map(|i| [if i % 2 == 0 { 255 } else { 0 }; 4]).collect();
-        let tone = tones(&img, 10, 10, 40)[Zone::Left as usize];
+        let tone = tones(&img, 10, 10, 40, &Tones::default())[Zone::Left as usize];
         assert!((tone.level - 188.0 / 255.0).abs() < 0.12, "{tone:?}");
         // A grey picture keeps its own brightness.
-        let grey = tones(&[128; 400], 10, 10, 40)[Zone::Middle as usize];
+        let grey = tones(&[128; 400], 10, 10, 40, &Tones::default())[Zone::Middle as usize];
         assert!((grey.level - 128.0 / 255.0).abs() < 0.01 && near(grey.color, [1.; 3]), "{grey:?}");
+    }
+
+    #[test]
+    fn the_main_colour_wins_over_a_mix() {
+        // `red` of every 10 pixels are red and the others `other`, as BGR.
+        let picture = |red: usize, other: [u8; 3]| -> Vec<u8> {
+            (0..400).flat_map(|i| if (i + i / 20 * 3) % 10 < red { [0, 0, 255, 0] } else { [other[0], other[1], other[2], 0] }).collect()
+        };
+        let main = |red, other, before: &Tones| tones(&picture(red, other), 20, 20, 80, before)[Zone::Left as usize];
+        let none = Tones::default();
+        assert!(near(main(7, [255, 0, 0], &none).color, [1., 0., 0.]));
+        assert!(near(main(3, [255, 0, 0], &none).color, [0., 0., 1.]));
+        assert!(near(main(3, [255, 255, 255], &none).color, [1., 1., 1.]));
+        // Black gives no light, so it dims the bulb but doesn't take away the colour.
+        let night = main(3, [0, 0, 0], &none);
+        assert!(near(night.color, [1., 0., 0.]) && night.level < 0.7, "{night:?}");
+        // About even: it stays with what it showed.
+        for shown in [[1., 0., 0.], [0., 0., 1.]] {
+            let before = [Tone { color: shown, level: 1.0 }; 5];
+            assert!(near(main(5, [255, 0, 0], &before).color, shown));
+        }
     }
 
     #[test]
@@ -242,7 +288,8 @@ mod tests {
         let both = join(&[one([1., 0., 0.]), one([0., 0., 1.])]);
         assert_eq!(both[Zone::Left as usize].color, [1., 0., 0.]);
         assert_eq!(both[Zone::RightTop as usize].color, [0., 0., 1.]);
-        assert_eq!(both[Zone::Middle as usize].color, [1., 0., 1.]);
+        let dim_and_bright = join(&[one([0.3, 0., 0.]), one([0., 0., 1.])]);
+        assert!(near(dim_and_bright[Zone::Middle as usize].color, [0., 0., 1.]));
         assert_eq!(join(&[]), Tones::default());
         let single = join(&[one([0.2, 0.5, 0.1])]);
         assert!(near(single[Zone::Middle as usize].on_screen(), [0.2, 0.5, 0.1]));

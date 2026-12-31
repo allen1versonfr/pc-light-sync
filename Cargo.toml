@@ -1,6 +1,6 @@
 [package]
 name = "pc-light-sync"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Makes room lights follow the PC screen: Philips Hue (fast) and Tuya bulbs (slow)"
 

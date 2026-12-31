@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1] - 2026-12-30
+
+### Fixed
+- Bulbs show the main colour of their part of the screen. Before, the colours were averaged, so red beside blue gave a purple
+  that wasn't on the screen.
+- With both screens, the middle bulb follows the brighter one instead of mixing the two.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

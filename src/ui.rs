@@ -281,7 +281,7 @@ impl Window {
             let all = if self.screens.len() == 2 { "Both" } else { "All" };
             if self.screens.len() != 1 {
                 ui.selectable_value(&mut s.screen, String::new(), all)
-                    .on_hover_text("The left bulb follows the leftmost screen, the right bulbs follow the rightmost one, and the middle bulb a mix.");
+                    .on_hover_text("The left bulb follows the leftmost screen, the right bulbs follow the rightmost one, and the middle bulb the brighter one.");
             }
             for d in &self.screens {
                 let picked = s.screen == d.name || (self.screens.len() == 1 && s.screen.is_empty());

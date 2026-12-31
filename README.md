@@ -12,7 +12,8 @@ A small Windows app that makes room lights follow the PC screen.
 | Energizer, far wall | middle of the screen |
 | Energizer, back-left corner | left edge of the screen |
 
-Setup lights each bulb and asks where it is, so any other arrangement works too.
+Each bulb shows the most common colour in its part of the screen, not an average, and is as bright as that part. Any other
+arrangement of bulbs works too.
 
 ## Use
 
@@ -31,7 +32,7 @@ were.
 
 | Setting | What it does |
 | --- | --- |
-| Screen | all screens together, or one. Together, the left bulb follows the leftmost screen, the right bulbs the rightmost one, and the middle bulb a mix |
+| Screen | all screens together, or one. Together, the left bulb follows the leftmost screen, the right bulbs the rightmost one, and the middle bulb the brighter one |
 | Reacts to | the picture, the picture with bass making the lights jump, or only the sound |
 | Brightness | of all bulbs. Each bulb also has its own |
 | Dark scenes | how much dark pictures are lifted; black stays dark |

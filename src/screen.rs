@@ -183,7 +183,7 @@ impl Capture {
     }
 
     /// The tones, or None when the picture hasn't changed.
-    fn look(&self) -> Result<Option<Tones>> {
+    fn look(&self, before: &Tones) -> Result<Option<Tones>> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut frame = None;
@@ -203,7 +203,7 @@ impl Capture {
             self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             let pitch = map.RowPitch as usize;
             let bytes = std::slice::from_raw_parts(map.pData as *const u8, pitch * (self.height - 1) + self.width * 4);
-            let tones = tones(bytes, self.width, self.height, pitch);
+            let tones = tones(bytes, self.width, self.height, pitch, before);
             self.context.Unmap(&self.staging, 0);
             Ok(Some(tones))
         }
@@ -238,7 +238,7 @@ pub fn watch(settings: watch::Receiver<Settings>, mode: watch::Receiver<Mode>) -
                 }
                 let mut changed = false;
                 for (capture, last) in &mut screens {
-                    match capture.look() {
+                    match capture.look(last) {
                         Ok(Some(new)) => (*last, changed) = (new, true),
                         Ok(None) => {}
                         Err(_) => lost = true,
@@ -275,8 +275,8 @@ mod tests {
             let (mut frames, mut busy, mut last) = (0, Duration::ZERO, None);
             for _ in 0..125 {
                 let start = Instant::now();
-                for (capture, _) in &screens {
-                    if let Some(tones) = capture.look().unwrap() {
+                for (capture, shown) in &screens {
+                    if let Some(tones) = capture.look(shown).unwrap() {
                         frames += 1;
                         last = Some(tones.map(|t| t.on_screen()));
                     }
