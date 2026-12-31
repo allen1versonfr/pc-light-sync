@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.6.0] - 2026-12-30
+
+### Added
+- Main colour of: Its own area (as before), or The whole screen, which gives every bulb the same colour.
+
 ## [0.5.1] - 2026-12-30
 
 ### Fixed

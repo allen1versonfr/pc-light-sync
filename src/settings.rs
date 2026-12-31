@@ -58,6 +58,8 @@ impl Default for BulbSettings {
 pub struct Settings {
     /// The name of one screen, or empty for all of them.
     pub screen: String,
+    /// Every bulb shows the main colour of the whole screen, and not of its own part.
+    pub whole: bool,
     /// 0 to 1.
     pub brightness: f32,
     /// How far dark scenes are lifted, 0 to 1.
@@ -84,6 +86,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             screen: String::new(),
+            whole: false,
             brightness: 1.0,
             lift: 0.6,
             color: 1.0,

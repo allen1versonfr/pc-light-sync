@@ -1,7 +1,7 @@
 //! Reads the screens through DXGI and shrinks them on the graphics card, so the CPU only sees tiny pictures.
 use crate::{
     Mode,
-    color::{Tones, join, tones},
+    color::{Tones, Zone, join, tones},
     settings::{React, Settings},
 };
 use std::time::{Duration, Instant};
@@ -183,7 +183,7 @@ impl Capture {
     }
 
     /// The tones, or None when the picture hasn't changed.
-    fn look(&self, before: &Tones) -> Result<Option<Tones>> {
+    fn look(&self, before: &Tones, whole: bool) -> Result<Option<Tones>> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut frame = None;
@@ -203,7 +203,7 @@ impl Capture {
             self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             let pitch = map.RowPitch as usize;
             let bytes = std::slice::from_raw_parts(map.pData as *const u8, pitch * (self.height - 1) + self.width * 4);
-            let tones = tones(bytes, self.width, self.height, pitch, before);
+            let tones = tones(bytes, self.width, self.height, pitch, before, whole);
             self.context.Unmap(&self.staging, 0);
             Ok(Some(tones))
         }
@@ -227,18 +227,21 @@ pub fn watch(settings: watch::Receiver<Settings>, mode: watch::Receiver<Mode>) -
     std::thread::spawn(move || {
         while !tx.is_closed() {
             // Windows ends the capture on a lock screen, a resolution change or a switch to full screen: start again.
-            let chosen = settings.borrow().screen.clone();
+            let read = || (settings.borrow().screen.clone(), settings.borrow().whole);
+            // A change of settings also starts again, as a still picture isn't sent twice.
+            let now = read();
+            let (chosen, whole) = now.clone();
             let (mut screens, all) = open(&chosen);
             let retry = (!all).then(|| Instant::now() + Duration::from_secs(3));
             let mut lost = screens.is_empty();
-            while !lost && !tx.is_closed() && settings.borrow().screen == chosen && retry.is_none_or(|t| Instant::now() < t) {
+            while !lost && !tx.is_closed() && read() == now && retry.is_none_or(|t| Instant::now() < t) {
                 if *mode.borrow() == Mode::Idle || settings.borrow().react == React::Sound {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
                 let mut changed = false;
                 for (capture, last) in &mut screens {
-                    match capture.look(last) {
+                    match capture.look(last, whole) {
                         Ok(Some(new)) => (*last, changed) = (new, true),
                         Ok(None) => {}
                         Err(_) => lost = true,
@@ -247,7 +250,8 @@ pub fn watch(settings: watch::Receiver<Settings>, mode: watch::Receiver<Mode>) -
                 if changed {
                     let names: Vec<_> = screens.iter().map(|(c, _)| c.name.as_str()).collect();
                     let order = settings.borrow().left_to_right(&names);
-                    tx.send_replace(join(&order.into_iter().map(|i| screens[i].1).collect::<Vec<_>>()));
+                    let all = join(&order.into_iter().map(|i| screens[i].1).collect::<Vec<_>>());
+                    tx.send_replace(if whole { [all[Zone::Middle as usize]; 5] } else { all });
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
@@ -276,7 +280,7 @@ mod tests {
             for _ in 0..125 {
                 let start = Instant::now();
                 for (capture, shown) in &screens {
-                    if let Some(tones) = capture.look(shown).unwrap() {
+                    if let Some(tones) = capture.look(shown, false).unwrap() {
                         frames += 1;
                         last = Some(tones.map(|t| t.on_screen()));
                     }

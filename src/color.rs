@@ -109,12 +109,11 @@ pub type Tones = [Tone; 5];
 /// Colours are counted in groups of 15 degrees, with one more group for greys and white.
 const GROUPS: usize = 24;
 
-/// The main colour of each zone of a small BGRA picture, and how much light the zone gives off. Averaging the colours too
+/// The main colour of each zone of a small BGRA picture, or of all of it for every zone if `whole`, and how much light the zone gives off. Averaging the colours too
 /// would turn red beside blue into a purple that is nowhere on the screen. `before` is the last result: a colour that is
 /// about as common as the one shown doesn't replace it, or the lights would flicker between the two.
-pub fn tones(bgra: &[u8], width: usize, height: usize, pitch: usize, before: &Tones) -> Tones {
-    ZONES.map(|(zone, _)| {
-        let [x0, y0, x1, y1] = zone.area();
+pub fn tones(bgra: &[u8], width: usize, height: usize, pitch: usize, before: &Tones, whole: bool) -> Tones {
+    let main = |[x0, y0, x1, y1]: [f32; 4], shown: Tone| {
         let span = |a: f32, b: f32, n: usize| (a * n as f32) as usize..((b * n as f32).ceil() as usize).min(n);
         let mut groups = [([0.0f32; 3], 0.0f32); GROUPS + 1];
         let (mut all, mut count) = ([0.0f32; 3], 0.0f32);
@@ -137,14 +136,14 @@ pub fn tones(bgra: &[u8], width: usize, height: usize, pitch: usize, before: &To
         }
         // A colour on the edge of two groups counts in full, so each group is taken with its neighbours.
         let near = |g: usize| if g == GROUPS { vec![g] } else { vec![(g + GROUPS - 1) % GROUPS, g, (g + 1) % GROUPS] };
-        let shown = before[zone as usize];
         let stay = (shown.level > 0.02).then(|| group(shown.color.map(to_screen)));
         let votes = |g: usize| near(g).iter().map(|n| groups[*n].1).sum::<f32>() * if stay == Some(g) { 1.25 } else { 1.0 };
         let best = (0..=GROUPS).max_by(|a, b| votes(*a).total_cmp(&votes(*b))).unwrap_or(GROUPS);
         let main = near(best).iter().fold([0.0; 3], |sum: Rgb, n| std::array::from_fn(|i| sum[i] + groups[*n].0[i]));
         let brightest = all.iter().fold(0.0, |a: f32, &c| a.max(c)) / count.max(1.0);
         Tone::new(main, to_screen(brightest))
-    })
+    };
+    if whole { [main([0.0, 0.0, 1.0, 1.0], before[0]); 5] } else { ZONES.map(|(zone, _)| main(zone.area(), before[zone as usize])) }
 }
 
 fn group(screen: Rgb) -> usize {
@@ -220,7 +219,7 @@ mod tests {
                 img[y * pitch + x * 4..][..3].copy_from_slice(&bgr);
             }
         }
-        let got = tones(&img, w, h, pitch, &Tones::default());
+        let got = tones(&img, w, h, pitch, &Tones::default(), false);
         let expect = [[0., 0., 1.], [1., 1., 1.], [0., 0., 0.], [0., 1., 0.], [1., 0., 0.]];
         for ((zone, _), want) in ZONES.iter().zip(expect) {
             let shown = got[*zone as usize].on_screen();
@@ -232,10 +231,10 @@ mod tests {
     fn mixes_light_and_not_screen_numbers() {
         // Half white, half black gives off half the light, which a screen writes as 188 of 255.
         let img: Vec<u8> = (0..100).flat_map(|i| [if i % 2 == 0 { 255 } else { 0 }; 4]).collect();
-        let tone = tones(&img, 10, 10, 40, &Tones::default())[Zone::Left as usize];
+        let tone = tones(&img, 10, 10, 40, &Tones::default(), false)[Zone::Left as usize];
         assert!((tone.level - 188.0 / 255.0).abs() < 0.12, "{tone:?}");
         // A grey picture keeps its own brightness.
-        let grey = tones(&[128; 400], 10, 10, 40, &Tones::default())[Zone::Middle as usize];
+        let grey = tones(&[128; 400], 10, 10, 40, &Tones::default(), false)[Zone::Middle as usize];
         assert!((grey.level - 128.0 / 255.0).abs() < 0.01 && near(grey.color, [1.; 3]), "{grey:?}");
     }
 
@@ -245,7 +244,7 @@ mod tests {
         let picture = |red: usize, other: [u8; 3]| -> Vec<u8> {
             (0..400).flat_map(|i| if (i + i / 20 * 3) % 10 < red { [0, 0, 255, 0] } else { [other[0], other[1], other[2], 0] }).collect()
         };
-        let main = |red, other, before: &Tones| tones(&picture(red, other), 20, 20, 80, before)[Zone::Left as usize];
+        let main = |red, other, before: &Tones| tones(&picture(red, other), 20, 20, 80, before, false)[Zone::Left as usize];
         let none = Tones::default();
         assert!(near(main(7, [255, 0, 0], &none).color, [1., 0., 0.]));
         assert!(near(main(3, [255, 0, 0], &none).color, [0., 0., 1.]));
@@ -258,6 +257,15 @@ mod tests {
             let before = [Tone { color: shown, level: 1.0 }; 5];
             assert!(near(main(5, [255, 0, 0], &before).color, shown));
         }
+    }
+
+    #[test]
+    fn the_whole_screen_gives_every_bulb_the_same() {
+        // The left 3 of 10 are blue, the rest red.
+        let img: Vec<u8> = (0..400).flat_map(|i| if i % 20 < 6 { [255, 0, 0, 0] } else { [0, 0, 255, 0] }).collect();
+        let look = |whole| tones(&img, 20, 20, 80, &Tones::default(), whole);
+        assert!(look(true).iter().all(|t| *t == look(true)[0] && near(t.color, [1., 0., 0.])));
+        assert!(near(look(false)[Zone::Left as usize].color, [0., 0., 1.]));
     }
 
     #[test]

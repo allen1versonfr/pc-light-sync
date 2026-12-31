@@ -34,7 +34,7 @@ const QUIET: Color32 = Color32::from_rgb(176, 168, 158);
 const AMBER: Color32 = Color32::from_rgb(242, 184, 75);
 
 const PANEL_WIDTH: f32 = 380.0;
-const HEIGHT: f32 = 840.0;
+const HEIGHT: f32 = 930.0;
 
 /// What the icon by the clock, or a second start of the app, asked for.
 static ASKED: AtomicU8 = AtomicU8::new(0);
@@ -304,6 +304,16 @@ impl Window {
                 ui.selectable_value(&mut s.react, react, name).on_hover_text(why);
             }
         });
+
+        if s.react != React::Sound {
+            heading(ui, "Main colour of");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut s.whole, false, "Its own area")
+                    .on_hover_text("Each bulb shows the most common colour in the part of the screen it follows.");
+                ui.selectable_value(&mut s.whole, true, "The whole screen")
+                    .on_hover_text("All bulbs show the same colour: the most common one on the screen.");
+            });
+        }
 
         heading(ui, "Light");
         egui::Grid::new("light").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {

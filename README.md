@@ -33,6 +33,7 @@ were.
 | Setting | What it does |
 | --- | --- |
 | Screen | all screens together, or one. Together, the left bulb follows the leftmost screen, the right bulbs the rightmost one, and the middle bulb the brighter one |
+| Main colour of | each bulb's own area of the screen, or the whole screen for all bulbs together |
 | Reacts to | the picture, the picture with bass making the lights jump, or only the sound |
 | Brightness | of all bulbs. Each bulb also has its own |
 | Dark scenes | how much dark pictures are lifted; black stays dark |
